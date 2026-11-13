@@ -1,0 +1,360 @@
+import { HarnessError } from "../errors.ts";
+import { readSse } from "../providers/sse.ts";
+import type { Event, RunInput, RunMetrics, RunResult, RunStatus, Shape } from "../types.ts";
+
+/**
+ * The remote adapter: the same `Harness` interface, pointed at the runtime.
+ *
+ * This is the whole cloud migration story for an app that already uses the local
+ * harness — instead of `createHarness({ context: "./leftspin" })` you call
+ * `createRemoteHarness({ baseUrl, appKey, externalUserId })`, and every call site
+ * stays the same. What moves to the runtime is everything a laptop cannot do:
+ * durability across machines, per-user isolation, quotas, and the journal.
+ *
+ * Wire contract (documented in README → "Running against a runtime"):
+ *
+ *   POST /v1/session              { app_key, external_user_id }      → { token, expires_at }
+ *   POST /v1/runs                 { workflow, input, idempotency_key }
+ *                                                                   → { run_id, stream_url }
+ *   GET  /v1/runs/:id/events      SSE, `event:` = kind, `data:` = JSON, ends with
+ *                                 `event: stream.end`
+ *   GET  /v1/runs/:id             { id, status, output, usage? }      → the truth
+ *
+ * Note the deliberate asymmetry: the stream is used for text and progress, but
+ * the *terminal status* is read from the run resource. Inferring "did it finish"
+ * from event names would make this client break the first time the server adds
+ * one, and the resource is authoritative anyway.
+ */
+
+export interface RemoteOptions {
+  /** e.g. `https://api.example.com` — no trailing slash needed. */
+  baseUrl: string;
+  /** The app's publishable key (`pk_…`). Never a secret key: this runs on a client. */
+  appKey: string;
+  externalUserId: string;
+  /** Runtime workflow name. Default `chat`. */
+  workflow?: string;
+  fetchImpl?: typeof fetch;
+  /** Reuse a session instead of minting one per call. */
+  session?: RemoteSession;
+  /**
+   * Override the event mapping when your runtime version says something this
+   * client does not know yet. Returning null drops the frame.
+   */
+  mapEvent?: (kind: string, data: Record<string, unknown>) => Event | null;
+}
+
+export interface RemoteSession {
+  token: string;
+  expiresAtMs: number;
+  userId?: string;
+}
+
+const REFRESH_MARGIN_MS = 60_000;
+
+export class RemoteHarness {
+  private readonly options: Required<Pick<RemoteOptions, "baseUrl" | "appKey" | "externalUserId" | "workflow">> &
+    RemoteOptions;
+  private session: RemoteSession | null;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: RemoteOptions) {
+    this.options = {
+      workflow: "chat",
+      ...options,
+      baseUrl: options.baseUrl.replace(/\/+$/, ""),
+    };
+    this.session = options.session ?? null;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  /** Mint (or reuse) a short-lived user token. */
+  async signIn(): Promise<RemoteSession> {
+    if (this.session !== null && this.session.expiresAtMs - REFRESH_MARGIN_MS > Date.now()) return this.session;
+
+    const response = await this.fetchImpl(`${this.options.baseUrl}/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app_key: this.options.appKey, external_user_id: this.options.externalUserId }),
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `session: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+    const body = (await response.json()) as {
+      token?: string;
+      expires_at?: number | string;
+      user?: { id?: string };
+    };
+    if (typeof body.token !== "string") {
+      throw new HarnessError("provider_error", "session: response had no token");
+    }
+    this.session = {
+      token: body.token,
+      expiresAtMs: toEpochMs(body.expires_at),
+      ...(body.user?.id === undefined ? {} : { userId: body.user.id }),
+    };
+    return this.session;
+  }
+
+  async run(input: RunInput, opts: { signal?: AbortSignal; onEvent?: (event: Event) => void } = {}): Promise<RunResult> {
+    const signal = opts.signal ?? new AbortController().signal;
+    const session = await this.signIn();
+    const events: Event[] = [];
+    const emit = (event: Event): void => {
+      events.push(event);
+      opts.onEvent?.(event);
+    };
+
+    const created = await this.create(input, session, signal);
+    emit({
+      t: "run.start",
+      runId: created.runId,
+      shape: shapeOf(input),
+      trigger: input.trigger ?? "user",
+      // The runtime owns the prompt, so these are its hashes, not ours.
+      appPrefixHash: "",
+      userBlockHash: null,
+    });
+
+    let steps = 0;
+    let text = "";
+
+    const streamUrl =
+      created.streamUrl !== undefined && created.streamUrl !== ""
+        ? created.streamUrl
+        : `${this.options.baseUrl}/v1/runs/${created.runId}/events`;
+    const response = await this.fetchImpl(streamUrl, {
+      headers: { authorization: `Bearer ${session.token}`, accept: "text/event-stream" },
+      signal,
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `events: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+
+    for await (const frame of readSse(response, signal)) {
+      const kind = frame.event ?? "";
+      if (kind === "stream.end") break;
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(frame.data) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const mapped =
+        this.options.mapEvent !== undefined ? this.options.mapEvent(kind, data) : defaultMap(kind, data);
+      if (mapped === null) continue;
+      if (mapped.t === "text.delta") text += mapped.text;
+      if (mapped.t === "step.start") steps = Math.max(steps, mapped.step + 1);
+      emit(mapped);
+    }
+
+    // The resource is the source of truth for the outcome.
+    const record = await this.getRun(created.runId, session, signal);
+    const status = mapStatus(record.status);
+    const output = record.output ?? text;
+    const metrics = metricsFrom(record, steps, shapeOf(input));
+
+    emit({ t: "run.metrics", ...metrics });
+    emit({ t: "run.end", status, ...(record.reason === undefined ? {} : { reason: record.reason }), ...(output === undefined ? {} : { output }) });
+
+    return {
+      runId: created.runId,
+      status,
+      ...(record.reason === undefined ? {} : { reason: record.reason }),
+      output,
+      metrics,
+      events,
+      steps: [],
+    };
+  }
+
+  async *stream(input: RunInput, opts: { signal?: AbortSignal } = {}): AsyncIterable<Event> {
+    const queue: Event[] = [];
+    let done = false;
+    let notify: (() => void) | null = null;
+    const promise = this.run(input, {
+      ...opts,
+      onEvent: (event) => {
+        queue.push(event);
+        notify?.();
+      },
+    }).then(
+      () => {
+        done = true;
+        notify?.();
+      },
+      () => {
+        done = true;
+        notify?.();
+      },
+    );
+
+    for (;;) {
+      const next = queue.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      if (done) break;
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      notify = null;
+    }
+    await promise;
+  }
+
+  async scout(): Promise<string> {
+    throw new HarnessError(
+      "config_invalid",
+      "scout() runs inside the local loop; a remote run does its own model routing",
+    );
+  }
+
+  // -------------------------------------------------------------------------
+
+  private async create(
+    input: RunInput,
+    session: RemoteSession,
+    signal: AbortSignal,
+  ): Promise<{ runId: string; streamUrl?: string }> {
+    const body: Record<string, unknown> = {
+      workflow: this.options.workflow,
+      input: typeof input.input === "string" ? { text: input.input } : input.input,
+    };
+    // Stable per (user, request) so a client retry after a dropped connection
+    // resumes the runtime's run instead of creating a second one.
+    if (input.runId !== undefined) body["idempotency_key"] = input.runId;
+
+    const response = await this.fetchImpl(`${this.options.baseUrl}/v1/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${session.token}` },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `runs: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+    const created = (await response.json()) as { run_id?: string; stream_url?: string };
+    if (typeof created.run_id !== "string") {
+      throw new HarnessError("provider_error", "runs: response had no run_id");
+    }
+    return { runId: created.run_id, ...(created.stream_url === undefined ? {} : { streamUrl: created.stream_url }) };
+  }
+
+  private async getRun(
+    runId: string,
+    session: RemoteSession,
+    signal: AbortSignal,
+  ): Promise<{ status: string; output?: unknown; reason?: string; usage?: Record<string, number> }> {
+    const response = await this.fetchImpl(`${this.options.baseUrl}/v1/runs/${runId}`, {
+      headers: { authorization: `Bearer ${session.token}` },
+      signal,
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `run: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+    const body = (await response.json()) as Record<string, unknown>;
+    const record: { status: string; output?: unknown; reason?: string; usage?: Record<string, number> } = {
+      status: typeof body["status"] === "string" ? body["status"] : "failed",
+    };
+    if (body["output"] !== undefined) record.output = body["output"];
+    if (typeof body["reason"] === "string") record.reason = body["reason"];
+    if (body["usage"] !== undefined && typeof body["usage"] === "object" && body["usage"] !== null) {
+      record.usage = body["usage"] as Record<string, number>;
+    }
+    return record;
+  }
+}
+
+export async function createRemoteHarness(options: RemoteOptions): Promise<RemoteHarness> {
+  const harness = new RemoteHarness(options);
+  await harness.signIn();
+  return harness;
+}
+
+function defaultMap(kind: string, data: Record<string, unknown>): Event | null {
+  if (kind === "step.started") {
+    return { t: "step.start", step: typeof data["step"] === "number" ? data["step"] : 0 };
+  }
+  if (kind === "message" || kind === "text.delta") {
+    const text = typeof data["text"] === "string" ? data["text"] : typeof data["delta"] === "string" ? data["delta"] : "";
+    return text === "" ? null : { t: "text.delta", text };
+  }
+  if (kind === "tool.call" || kind === "tool.result") {
+    return null; // the runtime journals tool activity; it is not part of this surface
+  }
+  return null;
+}
+
+function mapStatus(status: string): RunStatus {
+  switch (status) {
+    case "completed":
+    case "ok":
+      return "ok";
+    case "canceled":
+    case "cancelled":
+    case "aborted":
+      return "aborted";
+    case "waiting":
+    case "awaiting_approval":
+      return "waiting";
+    default:
+      return "error";
+  }
+}
+
+function metricsFrom(
+  record: { usage?: Record<string, number> },
+  steps: number,
+  shape: Shape,
+): RunMetrics {
+  const usage = record.usage ?? {};
+  const num = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
+  return {
+    ttftMs: usage["ttft_ms"] === undefined ? null : num("ttft_ms"),
+    steps,
+    tokensIn: num("tokens_in") + num("input_tokens"),
+    tokensOut: num("tokens_out") + num("output_tokens"),
+    cacheReadTokens: num("cache_read_tokens"),
+    cacheWriteTokens: num("cache_write_tokens"),
+    costUsd: num("cost_usd"),
+    appPrefixHash: "",
+    userBlockHash: null,
+    prefixTokensEst: 0,
+    shape,
+  };
+}
+
+function shapeOf(input: RunInput): Shape {
+  return input.shape ?? "converse";
+}
+
+function toEpochMs(value: number | string | undefined): number {
+  if (typeof value === "number") {
+    // Seconds or milliseconds — runtime tokens are typically seconds since epoch.
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now() + 60 * 60 * 1000;
+}
+
+async function snippet(response: Response): Promise<string> {
+  try {
+    return (await response.text()).slice(0, 300);
+  } catch {
+    return "";
+  }
+}

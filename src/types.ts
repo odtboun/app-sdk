@@ -517,6 +517,9 @@ export interface Harness {
   scout(task: string, opts?: { maxTokens?: number; signal?: AbortSignal }): Promise<string>;
   /** Release the journal handle. Optional because a MemoryStore has none. */
   close?(): void;
-  /** The loaded app context, for inspection (`leftspin describe`). */
-  readonly context: AppContext;
+  /**
+   * The loaded app context. Present locally (where the prompt lives in files) and
+   * absent for a remote harness, where the runtime owns the context.
+   */
+  readonly context?: AppContext;
 }

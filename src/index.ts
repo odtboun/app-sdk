@@ -18,6 +18,16 @@ export { anthropicProvider, ANTHROPIC_PRICING, type AnthropicOptions } from "./p
 export { memoryStore } from "./store/memory.ts";
 export { sqliteStore, type SqliteStoreOptions } from "./store/sqlite.ts";
 
+export {
+  RemoteHarness,
+  createRemoteHarness,
+  type RemoteOptions,
+  type RemoteSession,
+} from "./remote/client.ts";
+
+export { loadEvalCases, runEvals, formatEvalReport, percentile, type EvalCase, type EvalReport } from "./eval/runner.ts";
+export { bench, formatBenchReport, type BenchReport, type BenchOptions } from "./eval/bench.ts";
+
 export { validateAgainstSchema, assertSupportedSchema, formatIssues, type ValidationIssue } from "./loop/validate.ts";
 export { idempotencyKey, buildToolRuntime, LOAD_TOOL, type ToolBinding, type ToolRuntime } from "./loop/tools.ts";
 
