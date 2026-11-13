@@ -1,0 +1,8 @@
+description: Show the price and seats left for one flight id
+mode: idempotent
+schema:
+  type: object
+  properties:
+    flight_id: {type: string, description: 'id returned by search'}
+  required: [flight_id]
+  additionalProperties: false

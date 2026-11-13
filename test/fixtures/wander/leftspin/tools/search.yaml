@@ -1,0 +1,10 @@
+description: Search flights, hotels and car rentals in the catalogue
+mode: idempotent
+hot: true
+schema:
+  type: object
+  properties:
+    query: {type: string, description: 'free-text search, e.g. "Lisbon in May"'}
+    limit: {type: integer, minimum: 1, maximum: 20}
+  required: [query]
+  additionalProperties: false

@@ -1,0 +1,2 @@
+{"input":"find me a flight to Lisbon","expect":{"text_contains":["Lisbon"]},"tags":["search"]}
+{"input":"cancel booking BK-1","expect":{"tool_called":"cancel_booking"},"tags":["refund","destructive"]}

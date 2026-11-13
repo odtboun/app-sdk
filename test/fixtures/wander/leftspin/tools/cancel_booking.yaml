@@ -1,0 +1,8 @@
+description: Cancel a booking and start the refund. Real money moves.
+mode: reconcilable
+schema:
+  type: object
+  properties:
+    booking_id: {type: string}
+  required: [booking_id]
+  additionalProperties: false

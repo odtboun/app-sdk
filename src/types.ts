@@ -117,6 +117,12 @@ export interface ToolSchema {
   name: string;
   description: string;
   schema: Record<string, unknown>;
+  /**
+   * O5: inline this schema in the app prefix. Declared in `tools/<name>.yaml`,
+   * never in code — anything that changes prefix bytes has to be a file, so the
+   * hash stays a function of the app context and not of a deploy.
+   */
+  hot?: boolean;
 }
 
 export interface ChatRequest {
@@ -144,6 +150,17 @@ export type ChatEvent =
     }
   | {
       t: "usage";
+      /**
+       * Invariant, enforced by every adapter: these four are disjoint.
+       *
+       *   tokensIn  = uncached input tokens
+       *   cacheRead = input tokens served from cache
+       *   cacheWrite = input tokens written to cache
+       *
+       * Providers disagree about whether their `prompt_tokens` includes cached
+       * tokens (OpenAI: yes; Anthropic: no), so normalising here is what keeps
+       * cost arithmetic and cache-hit rate correct across all of them.
+       */
       tokensIn: number;
       tokensOut: number;
       cacheRead: number;
@@ -308,11 +325,6 @@ export interface Tool {
   mode: ToolMode;
   /** Default 10s. Enforced by the harness, not trusted from the tool. */
   timeoutMs?: number;
-  /**
-   * O5: inline this schema in the app prefix. Non-hot tools appear as a one-line
-   * catalogue and are loaded with `load_tool` on demand.
-   */
-  hot?: boolean;
   run(args: unknown, ctx: ToolCtx): Promise<unknown>;
   /** Required when mode is "reconcilable". Returns undefined if the effect is absent. */
   reconcile?(idempotencyKey: string): Promise<unknown | undefined>;
@@ -340,6 +352,8 @@ export interface RunInput {
   shape?: Shape;
   /** O7: appended to the tail for this run only, allowlisted by the app context. */
   playbooks?: string[];
+  /** Text attachments, appended to the tail after the input. Text only in v1. */
+  artifacts?: Array<{ name: string; text: string }>;
   budget?: Budget;
   model?: string;
   /** Resume a journaled run. Everything already committed is replayed, not repeated. */
@@ -385,6 +399,12 @@ export interface AppContext {
   systemPrompt: string;
   /** Declared tools from `tools/*.yaml|json`, schema only. */
   toolDecls: ToolSchema[];
+  /**
+   * Declared reconciliation mode per tool, from the same files. Not model-facing,
+   * so it never enters the prefix; the harness cross-checks it against each
+   * handler and refuses to run when the two disagree.
+   */
+  toolModes: Record<string, ToolMode>;
   /** `policy` frontmatter — guardrails, routing, output contract. */
   policy: Record<string, unknown>;
   /** Optional examples block from frontmatter. */
@@ -405,8 +425,13 @@ export interface CachePlan {
   userBlock: { bytes: string; hash: string } | null;
   /** This request: playbooks, user input, artifacts. Never cached. */
   tail: string;
+  tailHash: string;
   /** Provider-shaped segments, breakpoints already placed. */
   segments: CacheSegment[];
+  /** Tool names whose schema is inlined in the prefix. */
+  inlineTools: string[];
+  /** Tool names listed by name only; reachable through `load_tool` (O5). */
+  cataloguedTools: string[];
 }
 
 // ---------------------------------------------------------------------------
