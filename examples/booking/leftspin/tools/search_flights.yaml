@@ -1,0 +1,11 @@
+description: Find flights between two cities on a date
+mode: idempotent
+hot: true
+schema:
+  type: object
+  properties:
+    from: {type: string, description: 'origin city, e.g. Istanbul'}
+    to: {type: string, description: 'destination city, e.g. Lisbon'}
+    date: {type: string, description: 'departure date, YYYY-MM-DD'}
+  required: [from, to]
+  additionalProperties: false

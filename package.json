@@ -3,6 +3,24 @@
   "version": "0.1.0",
   "description": "A byte-stable-prefix tool loop for mobile AI features. Import it into your own backend.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/odtboun/leftspin-harness.git"
+  },
+  "homepage": "https://github.com/odtboun/leftspin-harness#readme",
+  "bugs": {
+    "url": "https://github.com/odtboun/leftspin-harness/issues"
+  },
+  "keywords": [
+    "llm",
+    "harness",
+    "prompt-caching",
+    "tool-calling",
+    "agents",
+    "mobile",
+    "durable",
+    "idempotency"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.6"

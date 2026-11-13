@@ -1,0 +1,9 @@
+description: Book one seat on a flight for a named passenger. Charges the card on file.
+mode: unreconcilable
+schema:
+  type: object
+  properties:
+    flight_id: {type: string, description: 'id returned by search_flights'}
+    passenger: {type: string, description: 'full name on the booking'}
+  required: [flight_id, passenger]
+  additionalProperties: false

@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22 is the floor (type stripping + node:sqlite); 24 has both stable.
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: examples still run
+        run: node examples/booking/run.ts "find flights from Istanbul to Lisbon"
+      - name: CLI still works from a clean directory
+        run: |
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          node "$GITHUB_WORKSPACE/dist/cli.js" init
+          node "$GITHUB_WORKSPACE/dist/cli.js" run "find me a flight to Lisbon"
+          node "$GITHUB_WORKSPACE/dist/cli.js" eval
+          node "$GITHUB_WORKSPACE/dist/cli.js" bench --iterations 5
+      - name: package is small enough to actually get installed
+        run: |
+          size=$(npm pack --dry-run --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log(j[0].size)})")
+          echo "tarball: $size bytes"
+          test "$size" -lt 200000

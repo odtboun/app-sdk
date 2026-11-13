@@ -122,9 +122,11 @@ function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
   // declared tools and the input reads like a lookup, call the first one once.
   const tools = req.tools ?? [];
   if (turnIndex === 0 && tools.length > 0 && /\b(find|search|look up|flight|hotel|book|price|refund)\b/i.test(content)) {
-    const first = tools[0] as { name: string; schema: Record<string, unknown> };
-    const args = demoArgs(first.schema, content);
-    if (args !== null) return { toolCalls: [{ name: first.name, args }] };
+    // Prefer a read-shaped tool: the demo should not book a seat to say hello.
+    const chosen =
+      tools.find((t) => /^(search|find|list|get|read|lookup)/i.test(t.name)) ?? (tools[0] as { name: string; schema: Record<string, unknown> });
+    const args = demoArgs(chosen.schema, content);
+    if (args !== null) return { toolCalls: [{ name: chosen.name, args }] };
   }
 
   if (req.responseFormat?.type === "json_object") {
@@ -141,15 +143,20 @@ function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
   return { text: `mock reply (${String(content.length)} chars of input)` };
 }
 
-/** Fill the first required string property with the user's own words. */
+/** Fill every required string property with the user's own words, so the call validates. */
 function demoArgs(schema: Record<string, unknown>, content: string): Record<string, unknown> | null {
   const properties = (schema["properties"] ?? {}) as Record<string, Record<string, unknown>>;
-  const keys = Object.keys(properties);
-  if (keys.length === 0) return {};
-  const type = properties[keys[0] as string]?.["type"];
-  if (type !== "string") return null;
-  const request = content.includes("# Request") ? content.split("# Request").at(-1) ?? content : content;
-  return { [keys[0] as string]: request.trim().replace(/^# Request\s*/, "").slice(0, 200) };
+  const required = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : Object.keys(properties);
+  const request = content.includes("# Request") ? (content.split("# Request").at(-1) ?? content) : content;
+  const text = request.trim().replace(/^# Request\s*/, "").slice(0, 200);
+
+  const args: Record<string, unknown> = {};
+  for (const key of required) {
+    const property = properties[key];
+    if (property === undefined || property["type"] !== "string") return null;
+    args[key] = text;
+  }
+  return Object.keys(args).length === 0 ? {} : args;
 }
 
 /**

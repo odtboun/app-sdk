@@ -1,0 +1,2 @@
+{"input":"find flights from Istanbul to Lisbon","expect":{"text_contains":["Istanbul"]},"tags":["search"]}
+{"input":"what is the refund policy","expect":{"status":"ok"},"tags":["refund"]}
