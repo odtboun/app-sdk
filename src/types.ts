@@ -515,6 +515,8 @@ export interface Harness {
   stream(input: RunInput, opts?: { signal?: AbortSignal }): AsyncIterable<Event>;
   /** O8: a nested loop on a cheap model, returning text only. */
   scout(task: string, opts?: { maxTokens?: number; signal?: AbortSignal }): Promise<string>;
+  /** Release the journal handle. Optional because a MemoryStore has none. */
+  close?(): void;
   /** The loaded app context, for inspection (`leftspin describe`). */
   readonly context: AppContext;
 }
