@@ -1,0 +1,466 @@
+/**
+ * The public contract.
+ *
+ * Everything the runtime and any other implementation must agree on lives here.
+ * Two rules keep this file honest:
+ *
+ *   1. No type in this file may be added to without a conformance case in `test/`.
+ *   2. Nothing here may describe behaviour that is not testable from `node --test`.
+ */
+
+// ---------------------------------------------------------------------------
+// Task shapes (T1–T9). Naming them is what stops the loop special-casing verticals.
+// ---------------------------------------------------------------------------
+
+export type Shape =
+  | "extract"
+  | "media"
+  | "converse"
+  | "plan"
+  | "research"
+  | "transact"
+  | "ui"
+  | "batch";
+
+export type Trigger = "user" | "event" | "heartbeat";
+
+export type RunStatus = "ok" | "error" | "aborted" | "waiting";
+
+// ---------------------------------------------------------------------------
+// Events — the only thing a caller observes, and the only thing the journal stores.
+// ---------------------------------------------------------------------------
+
+export type Event =
+  | {
+      t: "run.start";
+      runId: string;
+      shape: Shape;
+      trigger: Trigger;
+      /** sha256 of the app prefix bytes. Identical across every user of the app. */
+      appPrefixHash: string;
+      /** sha256 of the per-user block, or null when no user was supplied. */
+      userBlockHash: string | null;
+    }
+  | { t: "step.start"; step: number }
+  | { t: "text.delta"; text: string }
+  | { t: "tool.call"; id: string; name: string; args: unknown }
+  | {
+      t: "tool.result";
+      id: string;
+      ok: boolean;
+      output?: unknown;
+      error?: string;
+      /** True when the result came from the journal instead of a fresh execution. */
+      replayed?: boolean;
+    }
+  | {
+      t: "run.metrics";
+      ttftMs: number | null;
+      steps: number;
+      tokensIn: number;
+      tokensOut: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      costUsd: number;
+      appPrefixHash: string;
+      userBlockHash: string | null;
+      /**
+       * Character-count estimate of the prefix, not a tokenizer result. Provider
+       * usage is authoritative; this exists so a cost regression is visible before
+       * a provider bill arrives.
+       */
+      prefixTokensEst: number;
+      shape: Shape;
+    }
+  | { t: "run.end"; status: RunStatus; reason?: string; output?: unknown };
+
+export type EventType = Event["t"];
+
+/** Events that survive a crash at a step boundary must be included here. */
+export const JOURNAL_EVENT_TYPES: readonly EventType[] = [
+  "run.start",
+  "step.start",
+  "tool.call",
+  "tool.result",
+  "run.metrics",
+  "run.end",
+] as const;
+
+// ---------------------------------------------------------------------------
+// Provider contract. Adapters normalise their wire format into ChatEvent.
+// ---------------------------------------------------------------------------
+
+export type ChatRole = "system" | "user" | "assistant" | "tool";
+
+export interface ChatMessage {
+  role: ChatRole;
+  content: string;
+  /** Set on role:"tool" messages. */
+  toolCallId?: string;
+  toolName?: string;
+  /** Set on role:"assistant" messages that requested tools. */
+  toolCalls?: Array<{ id: string; name: string; args: string }>;
+}
+
+/**
+ * One ordered chunk of the system prompt. `breakpoint: true` marks the end of a
+ * cacheable segment — Anthropic reads it as `cache_control`, OpenAI ignores it
+ * (its caching is automatic above a token threshold) but the byte order is the
+ * same, which is the whole point.
+ */
+export interface CacheSegment {
+  text: string;
+  breakpoint?: boolean;
+}
+
+export interface ToolSchema {
+  name: string;
+  description: string;
+  schema: Record<string, unknown>;
+}
+
+export interface ChatRequest {
+  model: string;
+  /** Cache segments, in order. Concatenating them yields the system prompt. */
+  system: CacheSegment[];
+  messages: ChatMessage[];
+  tools?: ToolSchema[];
+  temperature?: number;
+  maxTokens?: number;
+  responseFormat?: { type: "json_object" };
+  /** Always true: the harness never issues a non-streaming call. */
+  stream: true;
+}
+
+export type ChatEvent =
+  | { t: "text"; text: string }
+  | {
+      t: "tool.delta";
+      /** Provider-assigned block index; fragments for one call share it. */
+      index: number;
+      id?: string;
+      name?: string;
+      argsFragment?: string;
+    }
+  | {
+      t: "usage";
+      tokensIn: number;
+      tokensOut: number;
+      cacheRead: number;
+      cacheWrite: number;
+    }
+  | { t: "done"; finishReason: "stop" | "tool_calls" | "length" | "error" };
+
+/**
+ * Prices are USD per **million** tokens. Integer prices make the cost arithmetic
+ * exact: tokens × USD/Mtok is already micro-dollars, so no float ever accumulates
+ * into a wrong total.
+ */
+export interface Pricing {
+  inputPerMTok: number;
+  cachedInputPerMTok: number;
+  outputPerMTok: number;
+  /** Defaults to inputPerMTok. Anthropic charges 1.25× for a 5-minute write. */
+  cacheWritePerMTok?: number;
+  /** Provider-side minimum prefix length before caching engages, in tokens. */
+  minCacheableTokens?: number;
+}
+
+export interface Provider {
+  name: string;
+  pricing: Pricing;
+  stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent>;
+  countTokens?(text: string): number;
+}
+
+// ---------------------------------------------------------------------------
+// Journal records.
+// ---------------------------------------------------------------------------
+
+export interface RunInit {
+  runId: string;
+  appId: string;
+  userId?: string;
+  shape: Shape;
+  trigger: Trigger;
+  /** sha256 of the canonical user input. Never the input itself, unless wireBytes. */
+  inputHash: string;
+  appPrefixHash: string;
+  userBlockHash: string | null;
+  prefixTokensEst: number;
+  model: string;
+  startedAt: number;
+  /** Set when a trimmed or re-packaged run continues an earlier one (O-lineage). */
+  parentRunId?: string;
+  /** sha256 of the app context files, so a prompt edit is attributable. */
+  configHash?: string;
+}
+
+/**
+ * Written **before** a tool executes. This row is the difference between
+ * "exactly once" and "probably once": a crash between intent and result is
+ * recoverable only because the intent exists.
+ */
+export interface ToolIntent {
+  runId: string;
+  step: number;
+  callId: string;
+  tool: string;
+  argsHash: string;
+  /** sha256(runId, step, callId) — stable across replays, so effects dedupe. */
+  idempotencyKey: string;
+  createdAt: number;
+}
+
+export interface ToolResultRecord {
+  runId: string;
+  step: number;
+  callId: string;
+  tool: string;
+  ok: boolean;
+  output?: unknown;
+  error?: string;
+  idempotencyKey: string;
+  durationMs: number;
+  createdAt: number;
+  /** True when the value came from `tool.reconcile()` rather than `tool.run()`. */
+  reconciled?: boolean;
+}
+
+export interface StepRecord {
+  runId: string;
+  step: number;
+  model: string;
+  tokensIn: number;
+  tokensOut: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costMicroUsd: number;
+  ttftMs: number | null;
+  durationMs: number;
+  finishReason: string | null;
+  textHash?: string;
+}
+
+export interface RunRecord {
+  init: RunInit;
+  status: RunStatus | null;
+  reason?: string;
+  output?: unknown;
+  steps: StepRecord[];
+  intents: ToolIntent[];
+  results: ToolResultRecord[];
+  endedAt?: number;
+  /** Present only when requested via `getRun(id, { events: true })`. */
+  events?: Event[];
+  /** The exact bytes sent, when `journal.wireBytes` is on (O11). */
+  wireBytes?: string;
+}
+
+export interface Store {
+  /** Idempotent on runId: creating the same run twice is a no-op. */
+  createRun(init: RunInit): Promise<void>;
+  appendEvents(runId: string, events: Event[], now: number): Promise<void>;
+  putIntent(intent: ToolIntent): Promise<void>;
+  putResult(result: ToolResultRecord): Promise<void>;
+  putStep(step: StepRecord): Promise<void>;
+  getRun(runId: string, opts?: { events?: boolean }): Promise<RunRecord | null>;
+  listRuns(opts?: { limit?: number }): Promise<RunInit[]>;
+  /** Terminal state. Writes status, reason, output, endedAt in one transaction. */
+  finishRun(runId: string, patch: {
+    status: RunStatus;
+    reason?: string;
+    output?: unknown;
+    endedAt: number;
+    wireBytes?: string;
+  }): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Tools.
+// ---------------------------------------------------------------------------
+
+/**
+ * Declared reconciliation mode. This is not documentation, it is the crash
+ * recovery policy, and the harness refuses to guess:
+ *
+ *   idempotent     — safe to run twice. Re-executed on resume.
+ *   reconcilable   — has a `reconcile(key)` lookup. Asked before any re-execute.
+ *   unreconcilable — neither. A run that crashed after the intent is marked
+ *                    `indeterminate` rather than risk a double effect.
+ */
+export type ToolMode = "idempotent" | "reconcilable" | "unreconcilable";
+
+export interface ToolCtx {
+  runId: string;
+  step: number;
+  callId: string;
+  /** Pass this to the side effect so a retry collapses server-side. */
+  idempotencyKey: string;
+  signal: AbortSignal;
+  log: (message: string, fields?: Record<string, unknown>) => void;
+}
+
+export interface Tool {
+  name: string;
+  description: string;
+  schema: Record<string, unknown>;
+  mode: ToolMode;
+  /** Default 10s. Enforced by the harness, not trusted from the tool. */
+  timeoutMs?: number;
+  /**
+   * O5: inline this schema in the app prefix. Non-hot tools appear as a one-line
+   * catalogue and are loaded with `load_tool` on demand.
+   */
+  hot?: boolean;
+  run(args: unknown, ctx: ToolCtx): Promise<unknown>;
+  /** Required when mode is "reconcilable". Returns undefined if the effect is absent. */
+  reconcile?(idempotencyKey: string): Promise<unknown | undefined>;
+}
+
+// ---------------------------------------------------------------------------
+// Run input / result.
+// ---------------------------------------------------------------------------
+
+export interface Budget {
+  maxSteps?: number;
+  maxCostUsd?: number;
+}
+
+export interface RunInput {
+  input: string | Record<string, unknown>;
+  user?: {
+    id: string;
+    /** Frozen for the run. Mutating state mid-run would invalidate the prefix. */
+    profile?: Record<string, unknown>;
+    /** Bounded by `limits.maxUserBlockChars` and truncated at a line boundary. */
+    memory?: string;
+  };
+  trigger?: Trigger;
+  shape?: Shape;
+  /** O7: appended to the tail for this run only, allowlisted by the app context. */
+  playbooks?: string[];
+  budget?: Budget;
+  model?: string;
+  /** Resume a journaled run. Everything already committed is replayed, not repeated. */
+  runId?: string;
+  responseFormat?: { type: "json_object" };
+  temperature?: number;
+  maxTokens?: number;
+}
+
+export interface RunMetrics {
+  ttftMs: number | null;
+  steps: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  appPrefixHash: string;
+  userBlockHash: string | null;
+  prefixTokensEst: number;
+  shape: Shape;
+}
+
+export interface RunResult {
+  runId: string;
+  status: RunStatus;
+  reason?: string;
+  output: unknown;
+  metrics: RunMetrics;
+  /** Every event of the run, including replayed ones. */
+  events: Event[];
+  steps: StepRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// App context + packaging.
+// ---------------------------------------------------------------------------
+
+export interface AppContext {
+  /** Directory that was loaded, for error messages. */
+  dir: string;
+  /** `app.md` body with frontmatter removed, byte-normalised. */
+  systemPrompt: string;
+  /** Declared tools from `tools/*.yaml|json`, schema only. */
+  toolDecls: ToolSchema[];
+  /** `policy` frontmatter — guardrails, routing, output contract. */
+  policy: Record<string, unknown>;
+  /** Optional examples block from frontmatter. */
+  examples: string;
+  /** `model.default` / `model.scout` from frontmatter. */
+  model: { default?: string; scout?: string };
+  /** Allowlisted playbooks: `prompts/<name>.md`. */
+  playbooks: Map<string, string>;
+  evals: string[];
+  /** sha256 over every file read, so a prompt edit changes the config hash. */
+  configHash: string;
+}
+
+export interface CachePlan {
+  /** Immutable, hashed, shared by every user of the app. */
+  appPrefix: { bytes: string; hash: string; tokensEst: number };
+  /** Per-user, frozen at run start. */
+  userBlock: { bytes: string; hash: string } | null;
+  /** This request: playbooks, user input, artifacts. Never cached. */
+  tail: string;
+  /** Provider-shaped segments, breakpoints already placed. */
+  segments: CacheSegment[];
+}
+
+// ---------------------------------------------------------------------------
+// Harness.
+// ---------------------------------------------------------------------------
+
+export interface HarnessLimits {
+  /** Default 6. */
+  maxSteps: number;
+  /** Default 0.25 USD per run. */
+  maxCostUsd: number;
+  /** Default 10_000 ms per tool call. */
+  toolTimeoutMs: number;
+  /** Default 4 parallel tool calls. */
+  maxConcurrentTools: number;
+  /** Default 4_000 chars of user block. */
+  maxUserBlockChars: number;
+  /** Default 5 — a runaway tool loop cannot grow the tail without bound. */
+  maxStepsHardCap: number;
+}
+
+export interface JournalOptions {
+  /**
+   * O11: store the exact bytes sent.
+   *
+   * Default false. This is the difference between a journal that holds a prompt
+   * and one that holds user content, so it is opt-in and documented as PII.
+   */
+  wireBytes?: boolean;
+  /** Flush events per step instead of per event. Default true. */
+  batchEvents?: boolean;
+}
+
+export interface HarnessOptions {
+  /** App context directory, or an already-loaded context. */
+  context: string | AppContext;
+  provider: Provider;
+  /** Default: MemoryStore. SQLite for a real journal that survives a restart. */
+  store?: Store;
+  /** Overrides `model.*` from `app.md`. */
+  model?: { default: string; scout?: string };
+  tools?: Tool[];
+  limits?: Partial<HarnessLimits>;
+  journal?: JournalOptions;
+  /** Injected clock. Only ever used for timings and journal fields, never the prefix. */
+  now?: () => number;
+  appId?: string;
+}
+
+export interface Harness {
+  run(input: RunInput, opts?: { signal?: AbortSignal; onEvent?: (e: Event) => void }): Promise<RunResult>;
+  stream(input: RunInput, opts?: { signal?: AbortSignal }): AsyncIterable<Event>;
+  /** O8: a nested loop on a cheap model, returning text only. */
+  scout(task: string, opts?: { maxTokens?: number; signal?: AbortSignal }): Promise<string>;
+  /** The loaded app context, for inspection (`leftspin describe`). */
+  readonly context: AppContext;
+}
