@@ -70,7 +70,7 @@ export function mockProvider(options: MockOptions = {}): Provider {
         await sleep(options.latencyMs, signal);
       }
 
-      const turn = options.turn !== undefined ? await options.turn(req, turnIndex) : defaultTurn(req);
+      const turn = options.turn !== undefined ? await options.turn(req, turnIndex) : defaultTurn(req, turnIndex);
       if (turn.error !== undefined) {
         throw new Error(turn.error);
       }
@@ -114,13 +114,42 @@ export function mockProvider(options: MockOptions = {}): Provider {
   };
 }
 
-function defaultTurn(req: ChatRequest): MockTurn {
+function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
   const last = [...req.messages].reverse().find((m) => m.role === "user");
   const content = last?.content ?? "";
+
+  // The zero-config demo should show a tool round, not a canned echo: if the app
+  // declared tools and the input reads like a lookup, call the first one once.
+  const tools = req.tools ?? [];
+  if (turnIndex === 0 && tools.length > 0 && /\b(find|search|look up|flight|hotel|book|price|refund)\b/i.test(content)) {
+    const first = tools[0] as { name: string; schema: Record<string, unknown> };
+    const args = demoArgs(first.schema, content);
+    if (args !== null) return { toolCalls: [{ name: first.name, args }] };
+  }
+
   if (req.responseFormat?.type === "json_object") {
     return { text: JSON.stringify({ ok: true, input: content.slice(0, 200) }) };
   }
+
+  // Answer out of the tool result when there is one: the zero-config demo should
+  // look like an assistant that used its tool, not like an echo.
+  const toolMessage = [...req.messages].reverse().find((m) => m.role === "tool");
+  if (toolMessage !== undefined && toolMessage.content !== "") {
+    return { text: `Based on the tool result: ${toolMessage.content.slice(0, 300)}` };
+  }
+
   return { text: `mock reply (${String(content.length)} chars of input)` };
+}
+
+/** Fill the first required string property with the user's own words. */
+function demoArgs(schema: Record<string, unknown>, content: string): Record<string, unknown> | null {
+  const properties = (schema["properties"] ?? {}) as Record<string, Record<string, unknown>>;
+  const keys = Object.keys(properties);
+  if (keys.length === 0) return {};
+  const type = properties[keys[0] as string]?.["type"];
+  if (type !== "string") return null;
+  const request = content.includes("# Request") ? content.split("# Request").at(-1) ?? content : content;
+  return { [keys[0] as string]: request.trim().replace(/^# Request\s*/, "").slice(0, 200) };
 }
 
 /**

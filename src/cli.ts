@@ -1,0 +1,642 @@
+#!/usr/bin/env node
+/**
+ * `leftspin` — the CLI.
+ *
+ * It exists so the first 30 seconds need no configuration: `init`, then `run`,
+ * and you get a real run through the real loop with the mock provider, a
+ * metrics line, and a journal on disk. No account, no key, no network.
+ *
+ * Hand-written arg parsing on purpose: a dependency-free package does not get to
+ * take a dependency for twenty flags.
+ */
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createInterface } from "node:readline/promises";
+
+import { CONTEXT_DIR, loadAppContext } from "./context/appcontext.ts";
+import { buildCachePlan } from "./context/packager.ts";
+import { isHarnessError } from "./errors.ts";
+import { bench, formatBenchReport } from "./eval/bench.ts";
+import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
+import { createHarness, type AppHarness } from "./loop/harness.ts";
+import { mockProvider } from "./providers/mock.ts";
+import { anthropicProvider } from "./providers/anthropic.ts";
+import { openAICompatibleProvider } from "./providers/openai.ts";
+import { memoryStore } from "./store/memory.ts";
+import { sqliteStore } from "./store/sqlite.ts";
+import type { Event, Provider, RunInput, Shape, Tool } from "./types.ts";
+
+const VERSION = "0.1.0";
+
+const HELP = `leftspin — a byte-stable-prefix tool loop for mobile AI features
+
+Usage
+  leftspin <command> [options]
+
+Commands
+  init [dir]              scaffold a leftspin/ app context (never overwrites)
+  run <input...>          one run, streamed to stdout, then a metrics line
+  dev                     interactive loop against the same journal
+  eval [name...]          run evals/*.jsonl
+  bench                   prefix-cache benchmark: harness layout vs naive
+  describe                print the app context and its hashes
+  config                  print the resolved provider, model and paths
+  help                    this text
+  version                 print the version
+
+Options
+  --dir <path>            app context directory (default ./leftspin)
+  --provider <name>       mock | openai | anthropic  (default: from env, else mock)
+  --model <name>          model for this run
+  --api-key <key>         provider key (prefer the env var)
+  --base-url <url>        override the provider endpoint
+  --journal <path>        journal file, or :memory:  (default <dir>/data/journal.db)
+  --user <id>             user id for the per-user block
+  --playbook <name>       append a playbook to the tail (repeatable)
+  --shape <name>          extract|media|converse|plan|research|transact|ui|batch
+  --max-steps <n>         provider calls before the run stops (default 6)
+  --max-cost <usd>        money ceiling for one run (default 0.25)
+  --iterations <n>        bench: requests per layout (default 20)
+  --live                  bench: use the real provider instead of the mock
+  --json                  machine-readable output where it makes sense
+  -q, --quiet             suppress the streamed text, keep the metrics
+
+Environment
+  OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL
+  ANTHROPIC_API_KEY / ANTHROPIC_MODEL
+  LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
+  A .env file in the working directory is read if present.
+
+Examples
+  leftspin init && leftspin run "find me a flight to Lisbon"
+  OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
+  leftspin eval && leftspin bench
+`;
+
+interface Args {
+  command: string;
+  positional: string[];
+  flags: Map<string, string[]>;
+}
+
+const FLAGS_WITH_VALUES = new Set([
+  "dir",
+  "provider",
+  "model",
+  "api-key",
+  "base-url",
+  "journal",
+  "user",
+  "playbook",
+  "shape",
+  "max-steps",
+  "max-cost",
+  "iterations",
+]);
+
+function parseArgs(argv: string[]): Args {
+  const positional: string[] = [];
+  const flags = new Map<string, string[]>();
+  const set = (key: string, value: string): void => {
+    flags.set(key, [...(flags.get(key) ?? []), value]);
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (arg === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "-h") {
+      set("help", "true");
+      continue;
+    }
+    if (arg === "-q") {
+      set("quiet", "true");
+      continue;
+    }
+    if (arg === "--json") {
+      set("json", "true");
+      continue;
+    }
+    if (arg === "--live") {
+      set("live", "true");
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const name = eq < 0 ? arg.slice(2) : arg.slice(2, eq);
+      if (eq >= 0) {
+        set(name, arg.slice(eq + 1));
+        continue;
+      }
+      if (FLAGS_WITH_VALUES.has(name)) {
+        const next = argv[i + 1];
+        if (next === undefined) throw new Error(`--${name} needs a value`);
+        set(name, next);
+        i += 1;
+        continue;
+      }
+      set(name, "true");
+      continue;
+    }
+    positional.push(arg);
+  }
+
+  const [command = "help", ...rest] = positional;
+  return { command, positional: rest, flags };
+}
+
+function flag(args: Args, name: string): string | undefined {
+  return args.flags.get(name)?.at(-1);
+}
+
+function all(args: Args, name: string): string[] {
+  return args.flags.get(name) ?? [];
+}
+
+function flagNumber(args: Args, name: string): number | undefined {
+  const raw = flag(args, name);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`--${name} must be a number, got '${raw}'`);
+  return value;
+}
+
+async function loadDotenv(): Promise<void> {
+  const path = resolve(".env");
+  if (!existsSync(path)) return;
+  const text = await readFile(path, "utf8");
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+    if (match === null) continue;
+    const key = match[1] as string;
+    if (process.env[key] !== undefined && process.env[key] !== "") continue;
+    process.env[key] = (match[2] as string).replace(/^["']|["']$/g, "");
+  }
+}
+
+interface Resolved {
+  contextDir: string;
+  journalPath: string;
+  provider: Provider;
+  providerName: string;
+  note: string | null;
+  model?: string;
+}
+
+function env(name: string): string | undefined {
+  const value = process.env[name];
+  // An exported-but-empty variable is not a value. `LEFTSPIN_PROVIDER=` should
+  // mean "unset", not "unknown provider ''".
+  return value === undefined || value.trim() === "" ? undefined : value;
+}
+
+function makeProvider(args: Args): { provider: Provider; name: string; note: string | null } {
+  const explicit = flag(args, "provider") ?? env("LEFTSPIN_PROVIDER");
+  const openaiKey = env("OPENAI_API_KEY");
+  const anthropicKey = env("ANTHROPIC_API_KEY");
+  const chosen = explicit ?? (openaiKey !== undefined ? "openai" : anthropicKey !== undefined ? "anthropic" : "mock");
+
+  const baseUrl = flag(args, "base-url");
+  const model = flag(args, "model") ?? env("LEFTSPIN_MODEL");
+
+  if (chosen === "mock") {
+    return { provider: mockProvider(), name: "mock", note: "mock provider: no API key found, replies are canned" };
+  }
+  if (chosen === "openai") {
+    const key = flag(args, "api-key") ?? env("LEFTSPIN_API_KEY") ?? openaiKey;
+    if (key === undefined) throw new Error("provider openai needs OPENAI_API_KEY (or --api-key)");
+    const endpoint = baseUrl ?? env("OPENAI_BASE_URL");
+    return {
+      provider: openAICompatibleProvider({
+        apiKey: key,
+        ...(endpoint === undefined ? {} : { baseUrl: endpoint }),
+        ...(model === undefined ? {} : { model }),
+      }),
+      name: "openai",
+      note: null,
+    };
+  }
+  if (chosen === "anthropic") {
+    const key = flag(args, "api-key") ?? env("LEFTSPIN_API_KEY") ?? anthropicKey;
+    if (key === undefined) throw new Error("provider anthropic needs ANTHROPIC_API_KEY (or --api-key)");
+    return {
+      provider: anthropicProvider({
+        apiKey: key,
+        ...(baseUrl === undefined ? {} : { baseUrl }),
+        ...(model === undefined ? {} : { model }),
+      }),
+      name: "anthropic",
+      note: null,
+    };
+  }
+  throw new Error(`unknown provider '${chosen}' (expected mock, openai or anthropic)`);
+}
+
+async function resolveAll(args: Args): Promise<Resolved> {
+  const contextDir = resolve(flag(args, "dir") ?? CONTEXT_DIR);
+  const journalFlag = flag(args, "journal");
+  const journalPath = journalFlag ?? (flag(args, "dir") === undefined ? join(CONTEXT_DIR, "data", "journal.db") : join(contextDir, "data", "journal.db"));
+  const { provider, name, note } = makeProvider(args);
+  const model = flag(args, "model") ?? env("LEFTSPIN_MODEL");
+  return { contextDir, journalPath, provider, providerName: name, note, ...(model === undefined ? {} : { model }) };
+}
+
+function openStore(path: string): ReturnType<typeof sqliteStore> | ReturnType<typeof memoryStore> {
+  return path === ":memory:" ? memoryStore() : sqliteStore({ path: resolve(path) });
+}
+
+/** Tools a scaffolded app can actually run, so `init` then `run` is not a stub. */
+function demoTools(evals: Map<string, number>): Tool[] {
+  void evals;
+  return [
+    {
+      name: "search",
+      description: "Search the app's catalogue for flights, hotels and car rentals",
+      mode: "idempotent",
+      schema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: 'free-text search, e.g. "Lisbon in May"' },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      async run(args) {
+        const query = String((args as { query?: unknown }).query ?? "");
+        return { query, results: [{ title: `Example result for "${query}"`, price_eur: 89 }] };
+      },
+    },
+  ];
+}
+
+async function buildHarness(resolved: Resolved, args: Args): Promise<AppHarness> {
+  const context = await loadAppContext(resolved.contextDir);
+  const store = openStore(resolved.journalPath);
+  const maxSteps = flagNumber(args, "max-steps");
+  const maxCost = flagNumber(args, "max-cost");
+  const userTools = await loadUserTools(resolved.contextDir, context.toolDecls.map((d) => d.name));
+  const harness = await createHarness({
+    context,
+    provider: resolved.provider,
+    store,
+    tools: userTools,
+    ...(resolved.model === undefined ? {} : { model: { default: resolved.model } }),
+    ...(maxSteps === undefined && maxCost === undefined
+      ? {}
+      : { limits: { ...(maxSteps === undefined ? {} : { maxSteps }), ...(maxCost === undefined ? {} : { maxCostUsd: maxCost }) } }),
+  });
+  return harness as AppHarness;
+}
+
+/**
+ * Handlers are code, so the CLI has to find them. `leftspin.config.ts` next to
+ * the context directory is that place — the same file a developer's own backend
+ * imports, so the terminal and the server cannot drift.
+ */
+async function loadUserTools(contextDir: string, declared: string[]): Promise<Tool[]> {
+  const root = dirname(contextDir);
+  const candidates = [
+    join(root, "leftspin.config.ts"),
+    join(root, "leftspin.config.js"),
+    join(root, "leftspin.config.mjs"),
+  ];
+  const path = candidates.find((candidate) => existsSync(candidate));
+
+  if (path !== undefined) {
+    const module = (await import(pathToFileURL(path).href)) as { default?: { tools?: Tool[] } | Tool[] };
+    const exported = module.default;
+    const tools = Array.isArray(exported) ? exported : (exported?.tools ?? []);
+    return tools;
+  }
+
+  const demo = toolsFor(declared);
+  const missing = declared.filter((name) => !demo.some((tool) => tool.name === name));
+  if (missing.length > 0) {
+    throw new Error(
+      `no handler for ${missing.join(", ")}. Add leftspin.config.ts next to ${CONTEXT_DIR}/ exporting { tools: [...] }, or remove the declaration.`,
+    );
+  }
+  return demo;
+}
+
+function toolsFor(names: string[]): Tool[] {
+  const demo = demoTools(new Map());
+  return demo.filter((tool) => names.includes(tool.name));
+}
+
+function runInput(args: Args, input: string): RunInput {
+  const user = flag(args, "user");
+  const shape = flag(args, "shape") as Shape | undefined;
+  const playbooks = all(args, "playbook");
+  return {
+    input,
+    ...(user === undefined ? {} : { user: { id: user } }),
+    ...(shape === undefined ? {} : { shape }),
+    ...(playbooks.length === 0 ? {} : { playbooks }),
+  };
+}
+
+function metricsLine(result: { runId: string; status: string; reason?: string; metrics: { ttftMs: number | null; steps: number; tokensIn: number; tokensOut: number; cacheReadTokens: number; costUsd: number; appPrefixHash: string } }): string {
+  const m = result.metrics;
+  const totalIn = m.tokensIn + m.cacheReadTokens;
+  const hit = totalIn === 0 ? 0 : (m.cacheReadTokens / totalIn) * 100;
+  return [
+    `run ${result.runId.slice(0, 8)} → ${result.status}${result.reason === undefined ? "" : ` (${result.reason})`}`,
+    `  ttft ${m.ttftMs === null ? "-" : `${String(m.ttftMs)}ms`} · ${String(m.steps)} step(s) · in ${String(totalIn)} tok (${String(m.cacheReadTokens)} cached, ${hit.toFixed(0)}% hit) · out ${String(m.tokensOut)}`,
+    `  cost $${m.costUsd.toFixed(6)} · prefix ${m.appPrefixHash.slice(0, 12)}`,
+  ].join("\n");
+}
+
+async function cmdInit(args: Args): Promise<number> {
+  const target = resolve(args.positional[0] ?? CONTEXT_DIR);
+  if (existsSync(join(target, "app.md"))) {
+    process.stdout.write(`leftspin/: app.md already exists — nothing written.\n`);
+    return 0;
+  }
+
+  await mkdir(join(target, "tools"), { recursive: true });
+  await mkdir(join(target, "prompts"), { recursive: true });
+  await mkdir(join(target, "evals"), { recursive: true });
+
+  const files: Array<[string, string]> = [
+    [
+      "app.md",
+      `---
+name: MyApp
+model:
+  default: gpt-4o-mini
+  scout: gpt-4o-mini
+policy:
+  guardrails:
+    - Never invent prices or availability
+  output:
+    contract: plain text, at most 3 sentences
+---
+You are the assistant inside MyApp.
+
+Be brief and concrete. Every price or date you state must come from a tool result
+in this run; if a tool fails, say which one failed and offer a retry.
+`,
+    ],
+    [
+      "tools/search.yaml",
+      `description: Search the app's catalogue for flights, hotels and car rentals
+mode: idempotent
+schema:
+  type: object
+  properties:
+    query:
+      type: string
+      description: free-text search, e.g. "Lisbon in May"
+  required: [query]
+  additionalProperties: false
+`,
+    ],
+    [
+      "prompts/refund.md",
+      `Refunds are handled by the provider, not by us. Never state an amount.
+
+If the user asks about a refund:
+1. Call search with the booking id to find the booking.
+2. Tell them the provider processes it and they will see it within 7 days.
+3. Do not offer a credit you cannot issue.
+`,
+    ],
+    ['evals/smoke.jsonl', `{"input":"find me a flight to Lisbon","expect":{"text_contains":["Lisbon"]},"tags":["search"]}\n`],
+    ["data/.gitignore", "*\n!.gitignore\n"],
+  ];
+
+  for (const [rel, content] of files) {
+    const path = join(target, rel);
+    await mkdir(dirname(path), { recursive: true });
+    try {
+      await writeFile(path, content, { flag: "wx" });
+    } catch {
+      // Existing file: never overwrite a prompt someone wrote.
+    }
+  }
+
+  process.stdout.write(`Created ${target}
+  app.md            the prompt (frontmatter is config)
+  tools/search.yaml one declared tool, with a reconciliation mode
+  prompts/refund.md a playbook, loaded to the tail only when asked for
+  evals/smoke.jsonl golden cases, beside the prompt they test
+  data/             the journal (git-ignored)
+
+Next:
+  leftspin run "find me a flight to Lisbon"    # works with no API key
+  OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
+`);
+  return 0;
+}
+
+async function cmdRun(args: Args): Promise<number> {
+  const input = args.positional.join(" ");
+  if (input.trim() === "") throw new Error('run needs input, e.g. leftspin run "find me a flight"');
+
+  const resolved = await resolveAll(args);
+  if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
+  const harness = await buildHarness(resolved, args);
+  const quiet = args.flags.has("quiet");
+
+  const onEvent = (event: Event): void => {
+    if (quiet) return;
+    if (event.t === "text.delta") process.stdout.write(event.text);
+    if (event.t === "tool.call") process.stdout.write(`\n[tool] ${event.name} ${JSON.stringify(event.args)}\n`);
+    if (event.t === "tool.result") process.stdout.write(`[result] ${event.ok ? "ok" : `error: ${String(event.error)}`}\n`);
+  };
+
+  const result = await harness.run(runInput(args, input), { onEvent });
+  harness.close?.();
+  if (!quiet) process.stdout.write("\n");
+  process.stdout.write(`${metricsLine(result)}\n`);
+  return result.status === "ok" ? 0 : 1;
+}
+
+async function cmdDev(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
+  const harness = await buildHarness(resolved, args);
+  process.stdout.write(`leftspin dev — ${resolved.providerName}, journal ${resolved.journalPath}\n(/quit to exit, /new to start a new run)\n\n`);
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    for (;;) {
+      let line: string;
+      try {
+        line = await rl.question("> ");
+      } catch {
+        break;
+      }
+      const text = line.trim();
+      if (text === "" || text === "/quit" || text === "/exit") break;
+      if (text === "/new") {
+        process.stdout.write("ok, next turn starts a new run\n");
+        continue;
+      }
+      const result = await harness.run(runInput(args, text), {
+        onEvent: (event) => {
+          if (event.t === "text.delta") process.stdout.write(event.text);
+        },
+      });
+      process.stdout.write(`\n${metricsLine(result)}\n\n`);
+    }
+  } finally {
+    rl.close();
+    harness.close?.();
+  }
+  return 0;
+}
+
+async function cmdEval(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
+  const context = await loadAppContext(resolved.contextDir);
+
+  const wanted = args.positional.length === 0 ? context.evals : args.positional;
+  if (wanted.length === 0) throw new Error(`no evals found — add ${join(resolved.contextDir, "evals", "smoke.jsonl")}`);
+
+  const harness = await buildHarness(resolved, args);
+  let failed = 0;
+  const reports = [];
+
+  for (const name of wanted) {
+    const path = join(resolved.contextDir, "evals", `${name}.jsonl`);
+    const cases = await loadEvalCases(path);
+    const report = await runEvals(harness, cases, { file: path });
+    reports.push(report);
+    failed += report.total - report.passed;
+  }
+
+  harness.close?.();
+  if (args.flags.has("json")) {
+    process.stdout.write(`${JSON.stringify(reports, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${reports.map(formatEvalReport).join("\n\n")}\n`);
+  }
+  return failed === 0 ? 0 : 1;
+}
+
+async function cmdBench(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  const live = args.flags.has("live") === true;
+  if (live && resolved.providerName === "mock") {
+    throw new Error("--live needs a real provider: set OPENAI_API_KEY or ANTHROPIC_API_KEY");
+  }
+  if (!live && resolved.providerName !== "mock") {
+    process.stderr.write("note: using the mock provider; pass --live to measure a real API\n");
+  }
+  const context = await loadAppContext(resolved.contextDir);
+  const model = resolved.model ?? context.model.default ?? resolved.provider.defaultModel ?? "mock";
+  const iterations = flagNumber(args, "iterations") ?? 20;
+
+  const report = await bench({
+    context,
+    provider: live ? resolved.provider : mockProvider(),
+    model,
+    iterations,
+  });
+
+  if (args.flags.has("json")) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  else process.stdout.write(`${formatBenchReport(report)}\n`);
+  return 0;
+}
+
+async function cmdDescribe(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  const context = await loadAppContext(resolved.contextDir);
+  const plan = buildCachePlan(context, { input: "" }, { maxUserBlockChars: 4000 });
+
+  const lines = [
+    `context   ${context.dir}`,
+    `config    ${context.configHash.slice(0, 16)} (${String(context.toolDecls.length)} tool(s), ${String(context.playbooks.size)} playbook(s))`,
+    `prompt    ${String(context.systemPrompt.length)} chars`,
+    `prefix    ${plan.appPrefix.hash.slice(0, 16)} · ~${String(plan.appPrefix.tokensEst)} tokens`,
+    `policy    ${Object.keys(context.policy).length === 0 ? "(none)" : Object.keys(context.policy).join(", ")}`,
+    "",
+    "tools:",
+    ...context.toolDecls.map((decl) => {
+      const mode = context.toolModes[decl.name] ?? "idempotent (default)";
+      const inline = plan.inlineTools.includes(decl.name) ? "inline" : "catalogue";
+      return `  ${decl.name.padEnd(18)} ${mode.padEnd(16)} ${inline}`;
+    }),
+    "",
+    "playbooks:",
+    ...[...context.playbooks.keys()].map((name) => `  ${name}`),
+    "",
+    `evals:     ${context.evals.join(", ") || "(none)"}`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+  if (args.flags.has("json")) process.stdout.write(`${JSON.stringify({ plan, context }, null, 2)}\n`);
+  return 0;
+}
+
+async function cmdConfig(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  const context = await loadAppContext(resolved.contextDir).catch(() => null);
+  const lines = [
+    `provider  ${resolved.providerName}${resolved.note === null ? "" : " (fallback)"}`,
+    `model     ${resolved.model ?? context?.model.default ?? resolved.provider.defaultModel ?? "(provider default)"}`,
+    `context   ${resolved.contextDir}${context === null ? " (missing — run leftspin init)" : ""}`,
+    `journal   ${resolved.journalPath}`,
+    `pricing   in ${String(resolved.provider.pricing.inputPerMTok)}/Mtok · cached ${String(resolved.provider.pricing.cachedInputPerMTok)}/Mtok · out ${String(resolved.provider.pricing.outputPerMTok)}/Mtok`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function main(argv: string[]): Promise<number> {
+  await loadDotenv();
+  let args: Args;
+  try {
+    args = parseArgs(argv);
+  } catch (e) {
+    process.stderr.write(`error: ${(e as Error).message}\n`);
+    return 2;
+  }
+
+  if (args.flags.has("help") || args.command === "help") {
+    process.stdout.write(HELP);
+    return 0;
+  }
+  if (args.command === "version" || args.command === "--version") {
+    process.stdout.write(`${VERSION}\n`);
+    return 0;
+  }
+
+  try {
+    switch (args.command) {
+      case "init":
+        return await cmdInit(args);
+      case "run":
+        return await cmdRun(args);
+      case "dev":
+        return await cmdDev(args);
+      case "eval":
+        return await cmdEval(args);
+      case "bench":
+        return await cmdBench(args);
+      case "describe":
+        return await cmdDescribe(args);
+      case "config":
+        return await cmdConfig(args);
+      default:
+        process.stderr.write(`unknown command '${args.command}'\n\n${HELP}`);
+        return 2;
+    }
+  } catch (e) {
+    if (isHarnessError(e)) {
+      process.stderr.write(`error [${e.code}]: ${e.message}\n`);
+      return 1;
+    }
+    process.stderr.write(`error: ${(e as Error).message}\n`);
+    return 1;
+  }
+}
+
+const exitCode = await main(process.argv.slice(2));
+process.exitCode = exitCode;

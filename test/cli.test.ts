@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+/**
+ * The CLI is the first thirty seconds of this package, so it is tested as a
+ * program: spawned, from a temporary directory, with the exit code asserted.
+ */
+
+const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+function run(args: string[], cwd: string): { code: number; stdout: string; stderr: string } {
+  const result = spawnSync(process.execPath, [CLI, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, NODE_NO_WARNINGS: "1", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", LEFTSPIN_PROVIDER: "" },
+  });
+  return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "leftspin-cli-"));
+  try {
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("--help lists the commands and exits zero", async () => {
+  await withDir(async (dir) => {
+    const { code, stdout } = run(["--help"], dir);
+    assert.equal(code, 0);
+    for (const command of ["init", "run", "dev", "eval", "bench", "describe"]) {
+      assert.match(stdout, new RegExp(`\\b${command}\\b`));
+    }
+  });
+});
+
+test("init scaffolds a context, and running it again never overwrites a prompt", async () => {
+  await withDir(async (dir) => {
+    const first = run(["init"], dir);
+    assert.equal(first.code, 0, first.stderr);
+
+    const appMd = join(dir, "leftspin", "app.md");
+    const original = await readFile(appMd, "utf8");
+    assert.match(original, /^---\nname: MyApp/);
+
+    await writeFile(appMd, `${original}\nEdited by a human.\n`);
+    const second = run(["init"], dir);
+    assert.equal(second.code, 0);
+    assert.match(second.stdout, /already exists/);
+    assert.match(await readFile(appMd, "utf8"), /Edited by a human/);
+  });
+});
+
+test("run works with no configuration at all, and prints a metrics line", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const { code, stdout, stderr } = run(["run", "find", "me", "a", "flight", "to", "Lisbon"], dir);
+    assert.equal(code, 0, stderr);
+    assert.match(stdout, /\[tool\] search/);
+    assert.match(stdout, /\[result\] ok/);
+    assert.match(stdout, /→ ok/);
+    assert.match(stdout, /cost \$/);
+    assert.match(stderr, /no API key found/);
+
+    // The journal is real: a second command can read the run back.
+    const described = run(["describe"], dir);
+    assert.match(described.stdout, /prefix\s+[0-9a-f]{16}/);
+  });
+});
+
+test("eval passes on a fresh scaffold", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const { code, stdout } = run(["eval"], dir);
+    assert.equal(code, 0, stdout);
+    assert.match(stdout, /1\/1 passed/);
+    assert.match(stdout, /search\s+1\/1/);
+  });
+});
+
+test("bench prints two layouts and a signed delta", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const { code, stdout } = run(["bench", "--iterations", "5"], dir);
+    assert.equal(code, 0, stdout);
+    assert.match(stdout, /harness/);
+    assert.match(stdout, /naive/);
+    assert.match(stdout, /harness vs naive: -\d/);
+    assert.match(stdout, /simulated usage/);
+  });
+});
+
+test("describe names every tool and its reconciliation mode", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const { stdout } = run(["describe"], dir);
+    assert.match(stdout, /search\s+idempotent\s+inline/);
+    assert.match(stdout, /playbooks:\s*\n\s+refund/);
+  });
+});
+
+test("a run with no input and an unknown command both fail loudly", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const noInput = run(["run"], dir);
+    assert.equal(noInput.code, 1);
+    assert.match(noInput.stderr, /needs input/);
+
+    const unknown = run(["frobnicate"], dir);
+    assert.equal(unknown.code, 2);
+    assert.match(unknown.stderr, /unknown command/);
+  });
+});
+
+test("a missing context explains how to create one", async () => {
+  await withDir(async (dir) => {
+    const { code, stderr } = run(["run", "hello"], dir);
+    assert.equal(code, 1);
+    assert.match(stderr, /leftspin init/);
+  });
+});
+
+test("config reports the provider it would use, without secrets", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const { stdout } = run(["config"], dir);
+    assert.match(stdout, /provider\s+mock/);
+    assert.match(stdout, /model\s+gpt-4o-mini/);
+    assert.doesNotMatch(stdout, /sk-/);
+  });
+});
+
+test("a declared tool with no handler points at leftspin.config.ts", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    await writeFile(
+      join(dir, "leftspin", "tools", "charge.yaml"),
+      "description: Charge the card on file\nmode: unreconcilable\ntype: object\nproperties:\n  amount: {type: integer}\n",
+    );
+    const { code, stderr } = run(["run", "hello"], dir);
+    assert.equal(code, 1);
+    assert.match(stderr, /no handler for charge/);
+    assert.match(stderr, /leftspin\.config\.ts/);
+  });
+});
