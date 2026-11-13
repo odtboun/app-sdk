@@ -42,7 +42,7 @@ export async function openStream(req: StreamRequest): Promise<Response> {
         continue;
       }
       throw new HarnessError(
-        req.provider === "" ? "provider_error" : "provider_error",
+        "provider_error",
         `${req.provider}: request failed — ${(e as Error).message}`,
         { provider: req.provider },
         { cause: e },

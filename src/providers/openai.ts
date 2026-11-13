@@ -103,7 +103,13 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
 
       for await (const frame of readSse(response, signal)) {
         if (frame.data === "[DONE]") break;
-        const parsed = parseJsonFrame<OpenAIDelta>(frame.data, "openai");
+        const parsed = parseJsonFrame<OpenAIDelta & { error?: { message?: string } }>(frame.data, "openai");
+        // OpenAI can report an error as a stream frame rather than a status code.
+        if (parsed.error !== undefined) {
+          throw new HarnessError("provider_error", `openai: ${parsed.error.message ?? "stream error"}`, {
+            provider: "openai",
+          });
+        }
 
         if (parsed.usage !== undefined && parsed.usage !== null) {
           const promptTokens = parsed.usage.prompt_tokens ?? 0;

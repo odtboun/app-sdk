@@ -282,3 +282,18 @@ test("a malformed stream frame is a provider error, not a silent truncation", as
     await server.close();
   }
 });
+
+test("an error frame mid-stream is surfaced instead of looking like an empty answer", async () => {
+  const server = await serve((_req, res) =>
+    writeSse(res, `data: ${JSON.stringify({ error: { message: "context length exceeded" } })}\n\n`),
+  );
+  try {
+    const provider = openAICompatibleProvider({ apiKey: "k", baseUrl: `${server.base}/v1` });
+    await assert.rejects(
+      collect(provider.stream(REQUEST, new AbortController().signal)),
+      (e: unknown) => isHarnessError(e) && e.code === "provider_error" && /context length exceeded/.test(e.message),
+    );
+  } finally {
+    await server.close();
+  }
+});
