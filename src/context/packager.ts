@@ -15,6 +15,12 @@ import { canonicalJson, estimateTokens, hashValue, normalizeText, sha256Hex } fr
  *
  * 2. **One place that decides layout.** Assembling the prompt anywhere else is
  *    how a dynamic field ends up above a cached block and quietly costs 3×.
+ *
+ * Note on where tool schemas live: they are **not** pasted into the system text,
+ * because every provider has a native field for them and duplicating them would
+ * pay for the schemas twice. They are part of the cacheable prefix all the same,
+ * so `appPrefix.hash` covers `{ system text, tool schemas }` — a schema edit has
+ * to invalidate the cache, and it does.
  */
 
 /** Above this many declared tools, only `hot: true` schemas are inlined (O5). */
@@ -29,11 +35,13 @@ export interface PlanOptions {
 
 export function buildCachePlan(ctx: AppContext, input: RunInput, opts: PlanOptions): CachePlan {
   const split = splitTools(ctx.toolDecls, opts.hotToolLimit ?? HOT_TOOL_LIMIT);
-  const inlineSchemas = ctx.toolDecls.filter((d) => split.inline.includes(d.name));
+  const inlineSchemas = ctx.toolDecls
+    .filter((d) => split.inline.includes(d.name))
+    .map(schemaForModel)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-  const appPrefixBytes = assemble([
+  const systemBytes = assemble([
     section("System", ctx.systemPrompt),
-    split.inline.length === 0 ? null : section("Tools", canonicalJson(inlineSchemas.map(schemaForModel))),
     split.catalogued.length === 0 ? null : section("Tool catalogue", catalogueLines(split.catalogued, ctx.toolDecls)),
     Object.keys(ctx.policy).length === 0 ? null : section("Policy", canonicalJson(ctx.policy)),
     ctx.examples === "" ? null : section("Examples", ctx.examples),
@@ -42,14 +50,17 @@ export function buildCachePlan(ctx: AppContext, input: RunInput, opts: PlanOptio
   const userBlockBytes = buildUserBlock(input, opts.maxUserBlockChars);
   const tail = buildTail(ctx, input);
 
-  const segments: CacheSegment[] = [{ text: appPrefixBytes, breakpoint: true }];
+  const segments: CacheSegment[] = [{ text: systemBytes, breakpoint: true }];
   if (userBlockBytes !== null) segments.push({ text: userBlockBytes, breakpoint: true });
 
   return {
     appPrefix: {
-      bytes: appPrefixBytes,
-      hash: sha256Hex(appPrefixBytes),
-      tokensEst: estimateTokens(appPrefixBytes),
+      bytes: systemBytes,
+      // The cache key covers what is actually prefix-cached: system text plus the
+      // tool definitions the provider serialises ahead of it.
+      hash: sha256Hex(canonicalJson({ system: systemBytes, tools: inlineSchemas })),
+      tokensEst: estimateTokens(systemBytes) + estimateTokens(canonicalJson(inlineSchemas)),
+      tools: inlineSchemas,
     },
     userBlock: userBlockBytes === null ? null : { bytes: userBlockBytes, hash: sha256Hex(userBlockBytes) },
     tail,

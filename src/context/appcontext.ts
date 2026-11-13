@@ -43,6 +43,7 @@ export async function loadAppContext(dir = join(process.cwd(), CONTEXT_DIR)): Pr
 
   return {
     dir,
+    source: "directory",
     systemPrompt,
     toolDecls,
     toolModes,
@@ -90,6 +91,7 @@ export function defineAppContext(input: {
   };
   return {
     dir: input.dir ?? "<programmatic>",
+    source: "programmatic",
     systemPrompt,
     toolDecls,
     toolModes: {},

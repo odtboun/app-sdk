@@ -185,6 +185,8 @@ export interface Pricing {
 
 export interface Provider {
   name: string;
+  /** Used when neither the run nor the app context names a model. */
+  defaultModel?: string;
   pricing: Pricing;
   stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent>;
   countTokens?(text: string): number;
@@ -223,8 +225,13 @@ export interface ToolIntent {
   step: number;
   callId: string;
   tool: string;
+  /**
+   * The arguments as the model produced them, not just their hash. Replaying a
+   * run rebuilds the request from the log, so the payload has to be in the log.
+   */
+  args: unknown;
   argsHash: string;
-  /** sha256(runId, step, callId) — stable across replays, so effects dedupe. */
+  /** sha256(runId, step, tool, args) — stable across replays, so effects dedupe. */
   idempotencyKey: string;
   createdAt: number;
 }
@@ -256,6 +263,12 @@ export interface StepRecord {
   ttftMs: number | null;
   durationMs: number;
   finishReason: string | null;
+  /**
+   * The assistant text this step produced. Stored because a resumed run has to
+   * rebuild the conversation, and a step that produced no tool calls has no
+   * other record of what it said.
+   */
+  text?: string;
   textHash?: string;
 }
 
@@ -291,6 +304,8 @@ export interface Store {
     endedAt: number;
     wireBytes?: string;
   }): Promise<void>;
+  /** Release handles. Called by `harness.close()`. */
+  close?(): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +410,12 @@ export interface RunResult {
 export interface AppContext {
   /** Directory that was loaded, for error messages. */
   dir: string;
+  /**
+   * `directory` means the files are authoritative: every handler must have a
+   * declaration and agree with it. `programmatic` derives declarations from the
+   * handlers, which is the zero-config path.
+   */
+  source: "directory" | "programmatic";
   /** `app.md` body with frontmatter removed, byte-normalised. */
   systemPrompt: string;
   /** Declared tools from `tools/*.yaml|json`, schema only. */
@@ -419,8 +440,16 @@ export interface AppContext {
 }
 
 export interface CachePlan {
-  /** Immutable, hashed, shared by every user of the app. */
-  appPrefix: { bytes: string; hash: string; tokensEst: number };
+  /** The cacheable app prefix. */
+  appPrefix: {
+    /** System text exactly as sent. */
+    bytes: string;
+    /** sha256 over `{ system, tools }` — the real cacheable prefix. */
+    hash: string;
+    tokensEst: number;
+    /** Inline tool declarations, sorted; the provider serialises them natively. */
+    tools: ToolSchema[];
+  };
   /** Per-user, frozen at run start. */
   userBlock: { bytes: string; hash: string } | null;
   /** This request: playbooks, user input, artifacts. Never cached. */

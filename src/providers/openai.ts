@@ -1,0 +1,195 @@
+import { HarnessError } from "../errors.ts";
+import type { ChatEvent, ChatMessage, ChatRequest, Pricing, Provider } from "../types.ts";
+import { openStream, parseJsonFrame } from "./http.ts";
+import { readSse } from "./sse.ts";
+
+/**
+ * OpenAI (and anything OpenAI-compatible: DeepSeek, OpenRouter, Groq, vLLM).
+ *
+ * Two normalisations live here and nowhere else:
+ *
+ * - `prompt_tokens` **includes** cached tokens, so `tokensIn` is
+ *   `prompt_tokens - cached_tokens`. Getting this wrong double-charges every
+ *   cached request and makes the hit rate read as >100%.
+ * - OpenAI's cache is automatic above ~1024 tokens, so there is no cache marker
+ *   to send. The only lever is byte order, which the packager already owns.
+ */
+
+export interface OpenAICompatibleOptions {
+  apiKey: string;
+  /** Default `https://api.openai.com/v1`. Set this for OpenRouter et al. */
+  baseUrl?: string;
+  model?: string;
+  pricing?: Pricing;
+  headers?: Record<string, string>;
+  fetchImpl?: typeof fetch;
+  maxTokens?: number;
+}
+
+/**
+ * A price snapshot, not a truth. Providers change prices; pass `pricing` if you
+ * bill on it. Cache read is discounted 50% here, which is the OpenAI rate for
+ * cached input on the models listed.
+ */
+export const OPENAI_PRICING: Record<string, Pricing> = {
+  "gpt-4o-mini": { inputPerMTok: 0.15, cachedInputPerMTok: 0.075, outputPerMTok: 0.6, minCacheableTokens: 1024 },
+  "gpt-4o": { inputPerMTok: 2.5, cachedInputPerMTok: 1.25, outputPerMTok: 10, minCacheableTokens: 1024 },
+  "gpt-4.1-mini": { inputPerMTok: 0.4, cachedInputPerMTok: 0.1, outputPerMTok: 1.6, minCacheableTokens: 1024 },
+  "gpt-4.1": { inputPerMTok: 2, cachedInputPerMTok: 0.5, outputPerMTok: 8, minCacheableTokens: 1024 },
+};
+
+const FALLBACK_PRICING: Pricing = { inputPerMTok: 0.15, cachedInputPerMTok: 0.075, outputPerMTok: 0.6 };
+
+interface OpenAIDelta {
+  choices?: Array<{
+    delta?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        index?: number;
+        id?: string;
+        function?: { name?: string; arguments?: string };
+      }>;
+    };
+    finish_reason?: string | null;
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+  } | null;
+}
+
+export function openAICompatibleProvider(options: OpenAICompatibleOptions): Provider {
+  const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+  const defaultModel = options.model ?? "gpt-4o-mini";
+  const pricing = options.pricing ?? OPENAI_PRICING[defaultModel] ?? FALLBACK_PRICING;
+
+  return {
+    name: options.headers?.["x-provider-name"] ?? "openai",
+    defaultModel,
+    pricing,
+
+    async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
+      const body = {
+        model: req.model === "" ? defaultModel : req.model,
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: toOpenAIMessages(req),
+        ...(req.tools !== undefined && req.tools.length > 0
+          ? {
+              tools: req.tools.map((t) => ({
+                type: "function" as const,
+                function: { name: t.name, description: t.description, parameters: t.schema },
+              })),
+              tool_choice: "auto" as const,
+            }
+          : {}),
+        ...(req.temperature === undefined ? {} : { temperature: req.temperature }),
+        ...(req.maxTokens === undefined ? {} : { max_tokens: req.maxTokens }),
+        ...(req.responseFormat === undefined ? {} : { response_format: req.responseFormat }),
+      };
+
+      const response = await openStream({
+        provider: "openai",
+        url: `${baseUrl}/chat/completions`,
+        headers: { authorization: `Bearer ${options.apiKey}`, ...options.headers },
+        body,
+        signal,
+        ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      });
+
+      let usage: { tokensIn: number; tokensOut: number; cacheRead: number; cacheWrite: number } | null = null;
+      let finish: ChatEvent & { t: "done" } = { t: "done", finishReason: "stop" };
+
+      for await (const frame of readSse(response, signal)) {
+        if (frame.data === "[DONE]") break;
+        const parsed = parseJsonFrame<OpenAIDelta>(frame.data, "openai");
+
+        if (parsed.usage !== undefined && parsed.usage !== null) {
+          const promptTokens = parsed.usage.prompt_tokens ?? 0;
+          const cached = parsed.usage.prompt_tokens_details?.cached_tokens ?? 0;
+          usage = {
+            tokensIn: Math.max(0, promptTokens - cached),
+            tokensOut: parsed.usage.completion_tokens ?? 0,
+            cacheRead: cached,
+            cacheWrite: 0,
+          };
+        }
+
+        const choice = parsed.choices?.[0];
+        if (choice === undefined) continue;
+
+        const delta = choice.delta;
+        if (delta?.content !== undefined && delta.content !== null && delta.content !== "") {
+          yield { t: "text", text: delta.content };
+        }
+
+        for (const call of delta?.tool_calls ?? []) {
+          const index = call.index ?? 0;
+          const fragment: ChatEvent = { t: "tool.delta", index };
+          if (call.id !== undefined) fragment.id = call.id;
+          if (call.function?.name !== undefined) fragment.name = call.function.name;
+          if (call.function?.arguments !== undefined) fragment.argsFragment = call.function.arguments;
+          yield fragment;
+        }
+
+        if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+          finish = { t: "done", finishReason: mapFinish(choice.finish_reason) };
+        }
+      }
+
+      if (usage !== null) yield { t: "usage", ...usage };
+      yield finish;
+    },
+  };
+}
+
+function mapFinish(reason: string): "stop" | "tool_calls" | "length" | "error" {
+  if (reason === "tool_calls" || reason === "function_call") return "tool_calls";
+  if (reason === "length") return "length";
+  if (reason === "stop") return "stop";
+  return "error";
+}
+
+function toOpenAIMessages(req: ChatRequest): unknown[] {
+  const out: unknown[] = [];
+  if (req.system.length > 0) {
+    // Concatenation is the OpenAI shape: one system message, prefix first. The
+    // bytes are identical to the segmented form, which is why a cache hit is
+    // still earned here even though there is no marker to place.
+    out.push({ role: "system", content: req.system.map((s) => s.text).join("\n\n") });
+  }
+  for (const message of req.messages) {
+    out.push(toOpenAIMessage(message));
+  }
+  return out;
+}
+
+function toOpenAIMessage(message: ChatMessage): unknown {
+  if (message.role === "tool") {
+    return {
+      role: "tool",
+      tool_call_id: message.toolCallId ?? "",
+      content: message.content,
+    };
+  }
+  if (message.role === "assistant" && message.toolCalls !== undefined && message.toolCalls.length > 0) {
+    return {
+      role: "assistant",
+      content: message.content === "" ? null : message.content,
+      tool_calls: message.toolCalls.map((call) => ({
+        id: call.id,
+        type: "function",
+        function: { name: call.name, arguments: call.args },
+      })),
+    };
+  }
+  return { role: message.role, content: message.content };
+}
+
+export function assertOpenAIKey(key: string | undefined): string {
+  if (key === undefined || key.trim() === "") {
+    throw new HarnessError("config_invalid", "missing API key: set OPENAI_API_KEY (or pass apiKey)");
+  }
+  return key;
+}

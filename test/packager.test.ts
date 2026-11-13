@@ -5,8 +5,6 @@ import { fileURLToPath } from "node:url";
 import { defineAppContext, loadAppContext } from "../src/context/appcontext.ts";
 import { HOT_TOOL_LIMIT, buildCachePlan } from "../src/context/packager.ts";
 import type { AppContext, RunInput, ToolSchema } from "../src/types.ts";
-import { canonicalJson } from "../src/util/canonical.ts";
-
 const FIXTURE = fileURLToPath(new URL("./fixtures/wander/leftspin", import.meta.url));
 const OPTS = { maxUserBlockChars: 4000 };
 
@@ -38,18 +36,37 @@ test("nothing volatile can enter the prefix", async () => {
 test("sections appear in the fixed order, and empty ones are omitted", async () => {
   const ctx = await loadAppContext(FIXTURE);
   const prefix = buildCachePlan(ctx, { input: "hi" }, OPTS).appPrefix.bytes;
-  const order = ["# System", "# Tools", "# Policy"].map((s) => prefix.indexOf(s));
+  const order = ["# System", "# Policy"].map((s) => prefix.indexOf(s));
   assert.ok(order.every((i) => i >= 0));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.doesNotMatch(prefix, /# Examples/);
   assert.doesNotMatch(prefix, /# Tool catalogue/);
 });
 
-test("tools are inlined sorted by name with their schemas", async () => {
+test("tool schemas ride in the native field, not duplicated into the system text", async () => {
   const ctx = await loadAppContext(FIXTURE);
-  const prefix = buildCachePlan(ctx, { input: "hi" }, OPTS).appPrefix.bytes;
-  const declared = ctx.toolDecls.map((t) => ({ name: t.name, description: t.description, schema: t.schema }));
-  assert.ok(prefix.includes(canonicalJson(declared)));
+  const plan = buildCachePlan(ctx, { input: "hi" }, OPTS);
+  assert.deepEqual(
+    plan.appPrefix.tools.map((t) => t.name),
+    ["cancel_booking", "flight_detail", "search"],
+  );
+  // Paying for the schemas twice would be a real cost bug, and it would also
+  // make the hash cover bytes that are not sent.
+  assert.doesNotMatch(plan.appPrefix.bytes, /"input_schema"|"properties"/);
+  assert.match(plan.appPrefix.bytes, /You are the travel assistant/);
+});
+
+test("the prefix hash covers the tool definitions", async () => {
+  const ctx = await loadAppContext(FIXTURE);
+  const before = buildCachePlan(ctx, { input: "hi" }, OPTS).appPrefix.hash;
+  const edited: AppContext = {
+    ...ctx,
+    toolDecls: ctx.toolDecls.map((d) =>
+      d.name === "search" ? { ...d, schema: { ...d.schema, required: ["query", "limit"] } } : d,
+    ),
+  };
+  const after = buildCachePlan(edited, { input: "hi" }, OPTS).appPrefix.hash;
+  assert.notEqual(before, after);
 });
 
 test("the user block is a second, stable breakpoint and can be absent", async () => {

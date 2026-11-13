@@ -1,0 +1,914 @@
+import { randomUUID } from "node:crypto";
+
+import { loadAppContext } from "../context/appcontext.ts";
+import { buildCachePlan } from "../context/packager.ts";
+import { HarnessError, isHarnessError } from "../errors.ts";
+import { memoryStore } from "../store/memory.ts";
+import type {
+  AppContext,
+  CachePlan,
+  ChatMessage,
+  ChatRequest,
+  Event,
+  Harness,
+  HarnessLimits,
+  HarnessOptions,
+  JournalOptions,
+  RunInput,
+  RunMetrics,
+  RunResult,
+  RunStatus,
+  StepRecord,
+  Store,
+  ToolResultRecord,
+  ToolSchema,
+} from "../types.ts";
+import { estimateTokens, hashValue, sha256Hex } from "../util/canonical.ts";
+import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
+import {
+  LOAD_TOOL,
+  buildToolRuntime,
+  executeTool,
+  idempotencyKey,
+  mapWithConcurrency,
+  type ToolBinding,
+  type ToolRuntime,
+} from "./tools.ts";
+import { formatIssues, validateAgainstSchema, type ValidationIssue } from "./validate.ts";
+
+/**
+ * The loop.
+ *
+ * Everything in this file follows from one constraint: a mobile app has already
+ * returned to the user by the time most of this runs, so a run must be able to
+ * be re-driven from its journal, and no side effect may happen twice because of
+ * it. Everything else (streaming, budgets, metrics) is a consequence of that.
+ *
+ * The algorithm, in full:
+ *
+ *   while steps < maxSteps and cost < budget:
+ *     provider.stream → forward text, assemble tool calls
+ *     no tool calls  → the run is done
+ *     tool calls     → journal intent, execute, journal result
+ *     journal step   (only once its tools have run)
+ *
+ * Two rules that are load-bearing and easy to get wrong:
+ *
+ *   1. The step record is written **after** its tools ran. Writing it before
+ *      means a crash loses the side effects silently: the journal says the step
+ *      completed, so resume skips it and the run "succeeds" having done nothing.
+ *   2. Every exit path emits exactly one `run.end`. A run whose stream dies
+ *      without a terminal event leaves the client waiting forever.
+ */
+
+export const DEFAULT_LIMITS: HarnessLimits = {
+  maxSteps: 6,
+  maxCostUsd: 0.25,
+  toolTimeoutMs: 10_000,
+  maxConcurrentTools: 4,
+  maxUserBlockChars: 4_000,
+  maxStepsHardCap: 24,
+};
+
+export interface RunOptions {
+  signal?: AbortSignal;
+  onEvent?: (event: Event) => void;
+}
+
+export async function createHarness(options: HarnessOptions): Promise<Harness> {
+  const ctx = typeof options.context === "string" ? await loadAppContext(options.context) : options.context;
+  return new AppHarness(ctx, options);
+}
+
+export class AppHarness implements Harness {
+  readonly context: AppContext;
+
+  private readonly provider: HarnessOptions["provider"];
+  private readonly store: Store;
+  private readonly limits: HarnessLimits;
+  private readonly journal: JournalOptions;
+  private readonly now: () => number;
+  private readonly appId: string;
+  private readonly model: { default: string; scout?: string };
+  private readonly runtime: ToolRuntime;
+
+  constructor(context: AppContext, options: HarnessOptions) {
+    this.context = normalizeContext(context, options.tools ?? []);
+    this.provider = options.provider;
+    this.store = options.store ?? memoryStore();
+    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.journal = { batchEvents: true, ...options.journal };
+    this.now = options.now ?? Date.now;
+    this.appId = options.appId ?? "local";
+
+    const model = options.model ?? this.context.model;
+    const chosen = model.default ?? options.provider.defaultModel ?? "";
+    if (chosen === "") {
+      throw new HarnessError(
+        "config_invalid",
+        "no model selected: set `model.default` in app.md frontmatter, pass `model` to the harness, or use a provider that declares a default",
+      );
+    }
+    this.model = { default: chosen, ...(model.scout === undefined ? {} : { scout: model.scout }) };
+
+    // Building a plan with an empty tail validates the prefix and resolves the
+    // tool layout, so a broken app context fails at construction, not at 2am.
+    const probe = buildCachePlan(this.context, { input: "" }, { maxUserBlockChars: this.limits.maxUserBlockChars });
+    this.runtime = buildToolRuntime(this.context, options.tools ?? [], probe);
+  }
+
+  /** Release the journal handle, if the store has one. */
+  close(): void {
+    this.store.close?.();
+  }
+
+  async run(input: RunInput, opts: RunOptions = {}): Promise<RunResult> {
+    const signal = opts.signal ?? new AbortController().signal;
+    const limits = effectiveLimits(this.limits, input.budget);
+    const plan = buildCachePlan(this.context, input, { maxUserBlockChars: limits.maxUserBlockChars });
+    const runId = input.runId ?? randomUUID();
+    const events: Event[] = [];
+    const pending: Event[] = [];
+    const emit = (event: Event): void => {
+      events.push(event);
+      pending.push(event);
+      opts.onEvent?.(event);
+      if (this.journal.batchEvents === false) scheduleFlush();
+    };
+
+    const prior = input.runId === undefined ? null : await this.store.getRun(input.runId, { events: true });
+    if (prior !== null && (prior.status === "ok" || prior.status === "waiting")) {
+      // A finished run is replayed, not re-run: passing its id twice must never
+      // cost a second token. A *failed* run is different — `run()` with its id
+      // is a resume/retry from the journal, and committed steps are reused.
+      return toResult(prior, prior.status, prior.reason, prior.output);
+    }
+
+    let ended = false;
+    let terminalStatus: RunStatus = "error";
+    let terminalReason: string | undefined;
+    let terminalOutput: unknown;
+    const stepRecords: StepRecord[] = [];
+
+    const flush = async (): Promise<void> => {
+      if (pending.length === 0) return;
+      const batch = pending.splice(0, pending.length);
+      await this.store.appendEvents(runId, batch, this.now());
+    };
+
+    // `journal.batchEvents: false` writes every event as it happens. The default
+    // batches at step boundaries, because the step is the durability unit that
+    // matters and a write per token delta is a write per token delta.
+    let flushChain: Promise<void> = Promise.resolve();
+    const scheduleFlush = (): void => {
+      flushChain = flushChain.then(() => flush(), () => undefined);
+    };
+
+    const recordStep = async (record: StepRecord): Promise<void> => {
+      stepRecords.push(record);
+      await this.store.putStep(record);
+    };
+
+    const totals = {
+      tokensIn: 0,
+      tokensOut: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      costMicro: 0,
+      steps: 0,
+      ttftMs: null as number | null,
+    };
+
+    const metrics = (): RunMetrics => ({
+      ttftMs: totals.ttftMs,
+      steps: totals.steps,
+      tokensIn: totals.tokensIn,
+      tokensOut: totals.tokensOut,
+      cacheReadTokens: totals.cacheRead,
+      cacheWriteTokens: totals.cacheWrite,
+      costUsd: microToUsd(totals.costMicro),
+      appPrefixHash: plan.appPrefix.hash,
+      userBlockHash: plan.userBlock?.hash ?? null,
+      prefixTokensEst: plan.appPrefix.tokensEst,
+      shape: shapeOf(input),
+    });
+
+    const finish = async (status: RunStatus, reason?: string, output?: unknown): Promise<void> => {
+      if (ended) return;
+      ended = true;
+      terminalStatus = status;
+      terminalReason = reason;
+      terminalOutput = output;
+      emit({ t: "run.metrics", ...metrics() });
+      emit({ t: "run.end", status, ...(reason === undefined ? {} : { reason }), ...(output === undefined ? {} : { output }) });
+      await flush();
+      await this.store.finishRun(runId, {
+        status,
+        ...(reason === undefined ? {} : { reason }),
+        ...(output === undefined ? {} : { output }),
+        endedAt: this.now(),
+      });
+    };
+
+    // ---- resume ----------------------------------------------------------
+    const messages: ChatMessage[] = [];
+    const seenIntents = new Set<string>((prior?.intents ?? []).map((i) => i.idempotencyKey));
+    const resultsByKey = new Map<string, ToolResultRecord>();
+    let step = 0;
+
+    if (prior !== null) {
+      for (const record of prior.steps) totals.steps = Math.max(totals.steps, record.step + 1);
+      for (const record of prior.steps) {
+        accumulate(totals, record.costMicroUsd, {
+          tokensIn: record.tokensIn,
+          tokensOut: record.tokensOut,
+          cacheRead: record.cacheReadTokens,
+          cacheWrite: record.cacheWriteTokens,
+        });
+        const intents = prior.intents.filter((i) => i.step === record.step);
+        const results = prior.results.filter((r) => r.step === record.step);
+        messages.push({
+          role: "assistant",
+          content: record.text ?? "",
+          ...(intents.length === 0
+            ? {}
+            : { toolCalls: intents.map((i) => ({ id: i.callId, name: i.tool, args: JSON.stringify(i.args ?? {}) })) }),
+        });
+        for (const result of results) {
+          resultsByKey.set(result.idempotencyKey, result);
+          messages.push({
+            role: "tool",
+            content: result.ok ? stringify(result.output) : `error: ${result.error ?? "failed"}`,
+            toolCallId: result.callId,
+            toolName: result.tool,
+          });
+        }
+      }
+      step = totals.steps;
+      emit({
+        t: "run.start",
+        runId,
+        shape: shapeOf(input),
+        trigger: input.trigger ?? "user",
+        appPrefixHash: plan.appPrefix.hash,
+        userBlockHash: plan.userBlock?.hash ?? null,
+      });
+      emit({ t: "text.delta", text: "" }); // no-op frame keeps replay consumers framed
+    } else {
+      await this.store.createRun({
+        runId,
+        appId: this.appId,
+        ...(input.user?.id === undefined ? {} : { userId: input.user.id }),
+        shape: shapeOf(input),
+        trigger: input.trigger ?? "user",
+        inputHash: hashValue(input.input),
+        appPrefixHash: plan.appPrefix.hash,
+        userBlockHash: plan.userBlock?.hash ?? null,
+        prefixTokensEst: plan.appPrefix.tokensEst,
+        model: this.model.default,
+        startedAt: this.now(),
+        configHash: this.context.configHash,
+      });
+      emit({
+        t: "run.start",
+        runId,
+        shape: shapeOf(input),
+        trigger: input.trigger ?? "user",
+        appPrefixHash: plan.appPrefix.hash,
+        userBlockHash: plan.userBlock?.hash ?? null,
+      });
+    }
+
+    // ---- the loop --------------------------------------------------------
+    const loaded = new Set<string>();
+    let repairsLeft = 1;
+
+    for (;;) {
+      if (signal.aborted) {
+        await finish("aborted", "aborted");
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+      if (step >= limits.maxStepsHardCap) {
+        await finish("error", "max_steps_hard_cap");
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+      if (step >= limits.maxSteps) {
+        await finish("error", "max_steps");
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+      if (totals.costMicro >= Math.round(limits.maxCostUsd * 1_000_000)) {
+        await finish("error", "budget_exceeded");
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+
+      emit({ t: "step.start", step });
+      const request = this.buildRequest(plan, input, messages, loaded);
+      const startedAt = this.now();
+      let ttft: number | null = null;
+      const streamed = { text: "", calls: new Map<number, { id?: string; name?: string; args: string }>() };
+      let usage: Usage = { tokensIn: 0, tokensOut: 0, cacheRead: 0, cacheWrite: 0 };
+      let finishReason: string | null = null;
+
+      try {
+        for await (const chunk of this.provider.stream(request, signal)) {
+          if (ttft === null) ttft = this.now() - startedAt;
+          switch (chunk.t) {
+            case "text":
+              streamed.text += chunk.text;
+              emit({ t: "text.delta", text: chunk.text });
+              break;
+            case "tool.delta": {
+              const slot = streamed.calls.get(chunk.index) ?? { args: "" };
+              if (chunk.id !== undefined) slot.id = chunk.id;
+              if (chunk.name !== undefined) slot.name = chunk.name;
+              if (chunk.argsFragment !== undefined) slot.args += chunk.argsFragment;
+              streamed.calls.set(chunk.index, slot);
+              break;
+            }
+            case "usage":
+              usage = {
+                tokensIn: chunk.tokensIn,
+                tokensOut: chunk.tokensOut,
+                cacheRead: chunk.cacheRead,
+                cacheWrite: chunk.cacheWrite,
+              };
+              break;
+            case "done":
+              finishReason = chunk.finishReason;
+              break;
+            default:
+              break;
+          }
+        }
+      } catch (e) {
+        const failure = abortOrHarnessError(e, signal);
+        totals.ttftMs ??= ttft;
+        await finish(failure.code === "aborted" ? "aborted" : "error", failure.code);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+
+      const stepCost = costMicroUsd(usage, this.provider.pricing);
+      totals.ttftMs ??= ttft;
+
+      const calls = [...streamed.calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+
+      if (calls.length === 0) {
+        accumulate(totals, stepCost, usage);
+        totals.steps = Math.max(totals.steps, step + 1);
+        await recordStep({
+          runId,
+          step,
+          model: request.model,
+          tokensIn: usage.tokensIn,
+          tokensOut: usage.tokensOut,
+          cacheReadTokens: usage.cacheRead,
+          cacheWriteTokens: usage.cacheWrite,
+          costMicroUsd: stepCost,
+          ttftMs: ttft,
+          durationMs: this.now() - startedAt,
+          finishReason,
+          ...(streamed.text === "" ? {} : { text: streamed.text, textHash: sha256Hex(streamed.text) }),
+        });
+        await flush();
+        await finish("ok", undefined, streamed.text === "" ? null : streamed.text);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+
+      // ---- validate before anything runs --------------------------------
+      const prepared = this.prepare(calls, runId, step);
+      const invalid = prepared.filter((p) => p.issues.length > 0);
+      if (invalid.length > 0) {
+        for (const item of invalid) {
+          emit({
+            t: "tool.result",
+            id: item.callId,
+            ok: false,
+            error: item.issues.map((i) => `${i.path}: ${i.message}`).join("; "),
+          });
+        }
+        accumulate(totals, stepCost, usage);
+        totals.steps = Math.max(totals.steps, step + 1);
+
+        if (repairsLeft > 0) {
+          repairsLeft -= 1;
+          const detail = invalid
+            .map((p) => `- ${p.name ?? "(unnamed)"}: ${p.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`)
+            .join("\n");
+          messages.push({
+            role: "user",
+            content: `Your tool call was rejected before it ran. Fix the arguments and call it again.\n${detail}`,
+          });
+          // A repair costs a provider call, so it costs a step and its tokens.
+          await recordStep({
+            runId,
+            step,
+            model: request.model,
+            tokensIn: usage.tokensIn,
+            tokensOut: usage.tokensOut,
+            cacheReadTokens: usage.cacheRead,
+            cacheWriteTokens: usage.cacheWrite,
+            costMicroUsd: stepCost,
+            ttftMs: ttft,
+            durationMs: this.now() - startedAt,
+            finishReason: "tool_args_invalid",
+            text: streamed.text,
+          });
+          step += 1;
+          await flush();
+          continue;
+        }
+
+        await finish("error", "tool_args_invalid");
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+
+      // ---- journal intent, execute, journal result -----------------------
+      for (const item of prepared) {
+        emit({ t: "tool.call", id: item.callId, name: item.name ?? "", args: item.args });
+      }
+
+      let fatal: HarnessError | null = null;
+      const executed = await mapWithConcurrency(prepared, limits.maxConcurrentTools, async (item) => {
+        if (fatal !== null) return null;
+        const key = item.key;
+        const already = resultsByKey.get(key);
+        if (already !== undefined) {
+          return { item, result: { ...already, callId: item.callId }, replayed: true };
+        }
+
+        const attempted = seenIntents.has(key);
+        if (attempted) {
+          const recovery = await this.recover(item, key, { runId, step }, limits, signal);
+          if (recovery.kind === "fatal") {
+            fatal = recovery.error;
+            return null;
+          }
+          if (recovery.kind === "reconciled") {
+            resultsByKey.set(key, recovery.result);
+            return { item, result: recovery.result, replayed: false };
+          }
+        }
+
+        await this.store.putIntent({
+          runId,
+          step,
+          callId: item.callId,
+          tool: item.name ?? "",
+          args: item.args,
+          argsHash: hashValue(item.args),
+          idempotencyKey: key,
+          createdAt: this.now(),
+        });
+        seenIntents.add(key);
+
+        const binding = item.binding;
+        if (binding === null) {
+          // Unreachable for validated calls; kept so the type system agrees.
+          throw new HarnessError("config_invalid", `missing binding for '${String(item.name)}'`);
+        }
+
+        const startedExecute = this.now();
+        const outcome = await executeTool(binding, item.args, {
+          runId,
+          step,
+          callId: item.callId,
+          idempotencyKey: key,
+          signal,
+          log: () => undefined,
+        }, limits.toolTimeoutMs);
+
+        const record: ToolResultRecord = {
+          runId,
+          step,
+          callId: item.callId,
+          tool: binding.name,
+          ok: outcome.ok,
+          ...(outcome.ok ? { output: outcome.output } : { error: outcome.error.message }),
+          idempotencyKey: key,
+          durationMs: this.now() - startedExecute,
+          createdAt: this.now(),
+        };
+        await this.store.putResult(record);
+        resultsByKey.set(key, record);
+        return { item, result: record, replayed: false };
+      });
+
+      if (fatal !== null) {
+        const error: HarnessError = fatal;
+        accumulate(totals, stepCost, usage);
+        totals.steps = Math.max(totals.steps, step + 1);
+        await flush();
+        await finish("error", error.code);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+      }
+
+      for (const entry of executed) {
+        if (entry === null) continue;
+        const { item, result, replayed } = entry;
+        emit({
+          t: "tool.result",
+          id: item.callId,
+          ok: result.ok,
+          ...(result.ok ? { output: result.output } : { error: result.error }),
+          ...(replayed ? { replayed: true } : {}),
+        });
+        if (result.ok && item.name === LOAD_TOOL) {
+          const schema = result.output as ToolSchema | undefined;
+          if (schema !== undefined && typeof schema.name === "string") loaded.add(schema.name);
+        }
+        messages.push({
+          role: "tool",
+          content: result.ok ? stringify(result.output) : `error: ${result.error ?? "failed"}`,
+          toolCallId: item.callId,
+          toolName: item.name ?? "",
+        });
+      }
+      messages.push({ role: "assistant", content: streamed.text });
+
+      accumulate(totals, stepCost, usage);
+      totals.steps = Math.max(totals.steps, step + 1);
+      // Written only now, after its tools ran: the step record is the marker
+      // that the side effects for that step are accounted for.
+      await recordStep({
+        runId,
+        step,
+        model: request.model,
+        tokensIn: usage.tokensIn,
+        tokensOut: usage.tokensOut,
+        cacheReadTokens: usage.cacheRead,
+        cacheWriteTokens: usage.cacheWrite,
+        costMicroUsd: stepCost,
+        ttftMs: ttft,
+        durationMs: this.now() - startedAt,
+        finishReason,
+        ...(streamed.text === "" ? {} : { text: streamed.text, textHash: sha256Hex(streamed.text) }),
+      });
+      await flush();
+
+      repairsLeft = 1;
+      step += 1;
+    }
+  }
+
+  async *stream(input: RunInput, opts: RunOptions = {}): AsyncIterable<Event> {
+    const queue: Event[] = [];
+    let done = false;
+    let failure: unknown = null;
+    let notify: (() => void) | null = null;
+
+    const promise = this.run(input, {
+      ...opts,
+      onEvent: (event) => {
+        queue.push(event);
+        opts.onEvent?.(event);
+        notify?.();
+      },
+    }).then(
+      () => {
+        done = true;
+        notify?.();
+      },
+      (e: unknown) => {
+        failure = e;
+        done = true;
+        notify?.();
+      },
+    );
+
+    for (;;) {
+      const next = queue.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      if (done) break;
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      notify = null;
+    }
+
+    await promise;
+    if (failure !== null) throw failure;
+  }
+
+  /**
+   * O8: a cheaper loop, not a second agent. One provider call, no tools, a hard
+   * return budget, text only — so the parent pays for one tail block instead of
+   * dragging ten tool results through its own context.
+   */
+  async scout(task: string, opts: { maxTokens?: number; signal?: AbortSignal } = {}): Promise<string> {
+    const maxTokens = opts.maxTokens ?? 512;
+    const signal = opts.signal ?? new AbortController().signal;
+    const model = this.model.scout ?? this.model.default;
+    let text = "";
+
+    for await (const chunk of this.provider.stream(
+      {
+        model,
+        system: [
+          {
+            text: "You are a bounded research sub-agent. You have no tools. Answer in plain text and stop when you have answered.",
+          },
+        ],
+        messages: [{ role: "user", content: task }],
+        maxTokens,
+        stream: true,
+      },
+      signal,
+    )) {
+      if (chunk.t === "text") text += chunk.text;
+      if (chunk.t === "done") break;
+    }
+
+    // A hard return budget, in the same character estimator the rest of the
+    // package uses, so a runaway scout cannot flood the parent's context.
+    const cap = maxTokens * 4;
+    return text.length <= cap ? text : `${text.slice(0, cap)}\n[scout truncated]`;
+  }
+
+  // -------------------------------------------------------------------------
+
+  private buildRequest(plan: CachePlan, input: RunInput, messages: ChatMessage[], loaded: Set<string>): ChatRequest {
+    const tools: ToolSchema[] = [...plan.appPrefix.tools];
+    const seen = new Set(tools.map((t) => t.name));
+    if (this.runtime.loader !== null) {
+      tools.push({
+        name: LOAD_TOOL,
+        description: this.runtime.loader.description,
+        schema: this.runtime.loader.schema,
+      });
+      seen.add(LOAD_TOOL);
+    }
+    for (const name of loaded) {
+      const decl = this.runtime.decls.get(name);
+      if (decl !== undefined && !seen.has(name)) {
+        tools.push(decl);
+        seen.add(name);
+      }
+    }
+
+    return {
+      model: input.model ?? this.model.default,
+      system: plan.segments,
+      messages: [...messages, { role: "user", content: plan.tail }],
+      ...(tools.length === 0 ? {} : { tools }),
+      ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+      ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
+      ...(input.responseFormat === undefined ? {} : { responseFormat: input.responseFormat }),
+      stream: true,
+    };
+  }
+
+  private prepare(
+    calls: Array<{ id?: string; name?: string; args: string }>,
+    runId: string,
+    step: number,
+  ): Array<{
+    callId: string;
+    name: string | undefined;
+    args: unknown;
+    key: string;
+    binding: ToolBinding | null;
+    issues: ValidationIssue[];
+  }> {
+    const out: Array<{
+      callId: string;
+      name: string | undefined;
+      args: unknown;
+      key: string;
+      binding: ToolBinding | null;
+      issues: ValidationIssue[];
+    }> = [];
+
+    calls.forEach((call, index) => {
+      const callId = call.id ?? `call_${String(index)}`;
+      let args: unknown = {};
+      let issues: ValidationIssue[] = [];
+
+      try {
+        args = call.args.trim() === "" ? {} : (JSON.parse(call.args) as unknown);
+      } catch (e) {
+        issues = [{ path: "$", message: `arguments are not valid JSON (${(e as Error).message})` }];
+      }
+
+      let binding = this.runtime.bindings.get(call.name ?? "") ?? null;
+      if (call.name === LOAD_TOOL && this.runtime.loader !== null) {
+        binding = {
+          name: LOAD_TOOL,
+          tool: this.runtime.loader,
+          decl: {
+            name: LOAD_TOOL,
+            description: this.runtime.loader.description,
+            schema: this.runtime.loader.schema,
+          },
+          mode: "idempotent",
+        };
+      }
+
+      if (binding === null && issues.length === 0) {
+        const available = [...this.runtime.bindings.keys()].join(", ");
+        issues = [{ path: "$", message: `unknown tool '${String(call.name)}'. Available: ${available}` }];
+      }
+      if (binding !== null && issues.length === 0) {
+        issues = validateAgainstSchema(binding.decl.schema, args);
+        if (issues.length > 0) {
+          issues = [{ path: "$", message: formatIssues(issues) }];
+        }
+      }
+
+      out.push({
+        callId,
+        name: call.name,
+        args,
+        key: idempotencyKey(runId, step, binding?.name ?? String(call.name), args),
+        binding,
+        issues,
+      });
+    });
+
+    return out;
+  }
+
+  /**
+   * What to do when the journal holds an intent for this call but no result:
+   * the process died between the two writes, so the effect may or may not have
+   * landed. The three modes are the whole answer, and guessing is not one of them.
+   */
+  private async recover(
+    item: { callId: string; name: string | undefined; binding: ToolBinding | null },
+    key: string,
+    at: { runId: string; step: number },
+    limits: HarnessLimits,
+    signal: AbortSignal,
+  ): Promise<{ kind: "execute" } | { kind: "reconciled"; result: ToolResultRecord } | { kind: "fatal"; error: HarnessError }> {
+    const binding = item.binding;
+    if (binding === null) {
+      return { kind: "fatal", error: new HarnessError("tool_indeterminate", `missing binding for '${String(item.name)}'`) };
+    }
+    if (binding.mode === "idempotent") return { kind: "execute" };
+    if (binding.mode === "unreconcilable") {
+      return {
+        kind: "fatal",
+        error: new HarnessError(
+          "tool_indeterminate",
+          `tool '${binding.name}' may have run before the crash and cannot be checked. Refusing to re-execute.`,
+          { tool: binding.name, idempotencyKey: key },
+        ),
+      };
+    }
+
+    const reconcile = binding.tool.reconcile;
+    if (reconcile === undefined) {
+      return {
+        kind: "fatal",
+        error: new HarnessError("config_invalid", `tool '${binding.name}' is reconcilable but has no reconcile()`),
+      };
+    }
+    const found = await reconcile.call(binding.tool, key);
+    void limits;
+    void signal;
+    if (found === undefined) return { kind: "execute" };
+
+    return {
+      kind: "reconciled",
+      result: {
+        runId: at.runId,
+        step: at.step,
+        callId: item.callId,
+        tool: binding.name,
+        ok: true,
+        output: found,
+        idempotencyKey: key,
+        durationMs: 0,
+        createdAt: this.now(),
+        reconciled: true,
+      },
+    };
+  }
+}
+
+function normalizeContext(ctx: AppContext, tools: HarnessOptions["tools"]): AppContext {
+  if (ctx.source !== "programmatic") return ctx;
+  if (ctx.toolDecls.length > 0) return ctx;
+  const list = tools ?? [];
+  if (list.length === 0) return ctx;
+
+  const decls: ToolSchema[] = list
+    .map((tool) => ({ name: tool.name, description: tool.description, schema: tool.schema }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  return {
+    ...ctx,
+    toolDecls: decls,
+    configHash: hashValue({
+      systemPrompt: ctx.systemPrompt,
+      policy: ctx.policy,
+      examples: ctx.examples,
+      tools: decls,
+    }),
+  };
+}
+
+function effectiveLimits(base: HarnessLimits, budget: RunInput["budget"]): HarnessLimits {
+  if (budget === undefined) return base;
+  return {
+    ...base,
+    maxSteps: budget.maxSteps ?? base.maxSteps,
+    maxCostUsd: budget.maxCostUsd ?? base.maxCostUsd,
+  };
+}
+
+function shapeOf(input: RunInput): RunMetrics["shape"] {
+  return input.shape ?? "converse";
+}
+
+function accumulate(
+  totals: { tokensIn: number; tokensOut: number; cacheRead: number; cacheWrite: number; costMicro: number },
+  costMicro: number,
+  usage: Usage,
+): void {
+  totals.tokensIn += usage.tokensIn;
+  totals.tokensOut += usage.tokensOut;
+  totals.cacheRead += usage.cacheRead;
+  totals.cacheWrite += usage.cacheWrite;
+  totals.costMicro += costMicro;
+}
+
+function abortOrHarnessError(e: unknown, signal: AbortSignal): HarnessError {
+  if (signal.aborted) return new HarnessError("aborted", "run aborted");
+  if (isHarnessError(e)) return e;
+  return new HarnessError("provider_error", (e as Error).message ?? "provider failed", {}, { cause: e });
+}
+
+function stringify(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
+function buildResult(
+  runId: string,
+  status: RunStatus,
+  reason: string | undefined,
+  output: unknown,
+  metrics: RunMetrics,
+  events: Event[],
+  steps: StepRecord[],
+): RunResult {
+  return {
+    runId,
+    status,
+    ...(reason === undefined ? {} : { reason }),
+    output,
+    metrics,
+    events,
+    steps,
+  };
+}
+
+function toResult(
+  record: NonNullable<Awaited<ReturnType<Store["getRun"]>>>,
+  status: RunStatus,
+  reason: string | undefined,
+  output: unknown,
+): RunResult {
+  const usage = record.steps.reduce(
+    (acc, step) => ({
+      tokensIn: acc.tokensIn + step.tokensIn,
+      tokensOut: acc.tokensOut + step.tokensOut,
+      cacheRead: acc.cacheRead + step.cacheReadTokens,
+      cacheWrite: acc.cacheWrite + step.cacheWriteTokens,
+      costMicro: acc.costMicro + step.costMicroUsd,
+      ttft: acc.ttft ?? step.ttftMs,
+    }),
+    { tokensIn: 0, tokensOut: 0, cacheRead: 0, cacheWrite: 0, costMicro: 0, ttft: null as number | null },
+  );
+
+  return {
+    runId: record.init.runId,
+    status,
+    ...(reason === undefined ? {} : { reason }),
+    output,
+    metrics: {
+      ttftMs: usage.ttft,
+      steps: record.steps.length,
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      cacheReadTokens: usage.cacheRead,
+      cacheWriteTokens: usage.cacheWrite,
+      costUsd: microToUsd(usage.costMicro),
+      appPrefixHash: record.init.appPrefixHash,
+      userBlockHash: record.init.userBlockHash,
+      prefixTokensEst: record.init.prefixTokensEst,
+      shape: record.init.shape,
+    },
+    events: record.events ?? [],
+    steps: record.steps,
+  };
+}
+
+export { estimateTokens };
