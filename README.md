@@ -289,7 +289,8 @@ npm run build && npm pack --dry-run        # 100 kB tarball, MIT
 ```
 
 `ARCHITECTURE.md` explains the write ordering, the crash windows and why the idempotency key is derived
-from content.
+from content. `AGENTS.md` is the entry point for a coding agent — the hard rules, the invariants that
+have tests, and the list of things it must not claim.
 
 ## Licence
 

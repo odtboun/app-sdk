@@ -1,0 +1,100 @@
+# AGENTS.md — read this before changing anything
+
+`@leftspin/harness` is a **library**, not a program: it is imported into someone's backend. That single
+fact decides most of the rules below.
+
+## Hard rules
+
+1. **Zero runtime dependencies.** `dependencies` stays `{}`. Providers are `fetch`, the journal is
+   `node:sqlite`. A new dependency needs a written reason in the PR and a plan to remove it; the answer
+   to "we need a YAML parser" is "we have one, in `src/context/yaml.ts`".
+2. **No daemon, no working directory, no global mutable state.** Everything is per call. If a change
+   needs a background loop, a watcher, or a module-level cache, it belongs in the runtime, not here.
+3. **Nothing volatile may enter the app prefix.** No clock, no request id, no user id, no
+   map-iteration order. `assertPrefixStable` is the guard; `test/packager.test.ts` is the proof.
+4. **The step record is written after its tools ran.** Writing it earlier makes a crash look like a
+   completed step whose side effects never happened. `ARCHITECTURE.md` §2 has the ordering and §3 the
+   four crash windows.
+5. **Fail closed.** An unsupported JSON Schema keyword, an unknown tool mode, a handler that disagrees
+   with its declaration — each is a startup error whose message says how to fix it. Never a silently
+   ignored field.
+6. **Every behaviour ships with the test that would have caught its absence**, and for anything real
+   that test is behavioural — effect counts, hashes, event counts — not a response code.
+7. **Do not weaken the honesty sections.** `README.md → "What this cannot do"` and `ARCHITECTURE.md §10`
+   (deviations from `docs/APP_HARNESS_PLAN.md`) are part of the product, not decoration.
+
+## Run it
+
+```bash
+npm install
+npm test                     # node --test on the .ts sources; no build step
+npm run typecheck            # tsc --noEmit: strict, noUncheckedIndexedAccess
+npm run build && npm pack --dry-run
+node examples/booking/run.ts "find flights from Istanbul to Lisbon"
+node src/cli.ts --dir examples/booking/leftspin describe
+```
+
+All of it must stay green, and it must stay fast (currently ~5s, because everything is local and the
+mock provider is deterministic). If `npm test` gets slow, the cause is almost always a new network call
+or a real timer.
+
+## Where things live
+
+```
+src/types.ts              the public contract — change here first, tests follow
+src/util/canonical.ts     canonical JSON, byte normalisation, hashing (the cache depends on this)
+src/util/money.ts         the only place money is computed, in integer micro-dollars
+src/context/yaml.ts       YAML subset; flow collections included because JSON Schema uses them
+src/context/appcontext.ts the leftspin/ directory: app.md, tools/, prompts/, evals/
+src/context/packager.ts   prefix assembly; the only place layout is decided
+src/loop/harness.ts       the loop: resume, budgets, terminal events, wire-byte sidecar
+src/loop/tools.ts         binding checks, idempotency key, timeout, bounded parallelism
+src/loop/validate.ts      JSON Schema subset, fails closed
+src/store/*.ts            the journal (memory + SQLite, WAL)
+src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
+src/remote/client.ts      the same Harness interface against a runtime
+src/eval/*.ts             evals and the benchmark
+src/cli.ts                init / run / dev / eval / bench / describe / config
+test/crash.test.ts        real process death — the most important test in the repo
+test/providers.test.ts    real sockets, SSE written in 7-byte slices
+```
+
+## Invariants with tests (do not break these)
+
+| Invariant | Test |
+|---|---|
+| One prefix hash per app context, across users | `packager.test.ts` |
+| A prompt or schema edit changes the hash | `packager.test.ts`, `appcontext.test.ts` |
+| Intent on disk before the effect; one effect after a crash | `crash.test.ts` |
+| `unreconcilable` + no result ⇒ the run fails, it never re-runs | `crash.test.ts`, `harness.test.ts` |
+| The content-derived idempotency key survives a new `callId` | `harness.test.ts` |
+| Exactly one `run.end` on every path | `harness.test.ts` |
+| Budget is money, checked before a provider call (`maxCostUsd: 0` spends nothing) | `harness.test.ts` |
+| Abort reaches the tool, not just the stream | `harness.test.ts` |
+| Cached tokens are counted once, per each provider's convention | `providers.test.ts`, `canonical.test.ts` |
+| The wire-byte sidecar reproduces the reported hashes | `harness.test.ts` |
+| The naive layout never hits the cache and the stable layout does | `eval.test.ts` (via `bench`) |
+
+## Node and tooling notes
+
+- **Node 22.6+** is required to use the package (`node:sqlite`); **22.18+** to run the tests from
+  source, where TypeScript type stripping is on by default. Relative imports carry the `.ts` extension;
+  `tsc` rewrites them to `.js` in `dist/`.
+- `erasableSyntaxOnly` is on: **no enums, no namespaces, no parameter properties.** It keeps the
+  no-build dev loop working, and it is not negotiable.
+- Node 22 prints one `ExperimentalWarning` for `node:sqlite`. That is expected — do not silence
+  warnings globally to hide it.
+- Do not add a test framework, a bundler, or a linter dependency. `tsc --noEmit` plus `node --test` is
+  the whole toolchain, and for a package other people install into their own app, that is a feature.
+
+## Known gaps (do not claim these)
+
+- **Cross-machine durability.** A local run resumes on the same box only. That is the runtime's job.
+- **Multi-tenancy, quotas, fairness.** Single-tenant by construction.
+- **Sandboxed code execution.** There is none here, and there will not be one in this package.
+- **Proactive runs.** `trigger` is recorded, but nothing schedules or fires a run.
+- **Live provider verification in CI.** CI runs the mock and a local HTTP server. `bench --live` and a
+  real key are a manual step: do not write "verified against OpenAI/Anthropic" without that run.
+- **The remote adapter is tested against the documented contract**, not against a running runtime. If
+  the runtime's shapes move, `mapEvent` and `metricsFrom` in `src/remote/client.ts` are the two places
+  to reconcile.
