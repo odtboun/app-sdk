@@ -33,6 +33,9 @@ jobs:
           node "$GITHUB_WORKSPACE/dist/cli.js" run "find me a flight to Lisbon"
           node "$GITHUB_WORKSPACE/dist/cli.js" eval
           node "$GITHUB_WORKSPACE/dist/cli.js" bench --iterations 5
+          # Offline proof that the context hashes the same way when packaged for a
+          # runtime as it does locally: --dry-run prints the spec and opens no socket.
+          node "$GITHUB_WORKSPACE/dist/cli.js" push --dry-run
       - name: package is small enough to actually get installed
         run: |
           size=$(npm pack --dry-run --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log(j[0].size)})")

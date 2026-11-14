@@ -32,6 +32,7 @@ npm run typecheck            # tsc --noEmit: strict, noUncheckedIndexedAccess
 npm run build && npm pack --dry-run
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
 node src/cli.ts --dir examples/booking/leftspin describe
+node src/cli.ts --dir examples/booking/leftspin push --dry-run   # the spec a runtime receives
 ```
 
 All of it must stay green, and it must stay fast (currently ~5s, because everything is local and the
@@ -54,7 +55,7 @@ src/store/*.ts            the journal (memory + SQLite, WAL)
 src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
 src/remote/client.ts      the same Harness interface against a runtime
 src/eval/*.ts             evals and the benchmark
-src/cli.ts                init / run / dev / eval / bench / describe / config
+src/cli.ts                init / run / dev / eval / bench / describe / config / push
 test/crash.test.ts        real process death — the most important test in the repo
 test/providers.test.ts    real sockets, SSE written in 7-byte slices
 ```

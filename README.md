@@ -232,6 +232,27 @@ Wire contract: `POST /v1/session` → `POST /v1/runs` → SSE `GET /v1/runs/:id/
 status read from `GET /v1/runs/:id` (the resource is authoritative; inferring "did it finish" from
 event names breaks the first time the server adds one).
 
+### Shipping the context to a runtime
+
+`leftspin/` is the source of truth on your side, so the runtime takes a normalised snapshot of it rather
+than reading your files:
+
+```bash
+npx leftspin push --api https://your-runtime.example.com \
+  --app app_… --secret-key sk_…          # or LEFTSPIN_API / LEFTSPIN_SECRET_KEY
+```
+
+```
+pushed    1 · active
+prefix    9af73a0f14e6762a · ~297 tokens
+tools     3 inline, 3 declared
+```
+
+Each push is an immutable version, and every run records the version and the prefix hash it used — so
+"the answers got worse" and "the bill went up" are attributable to one prompt edit. Pushing the same
+bytes twice reuses the version instead of creating one. `--dry-run` prints exactly what would be sent
+and touches no socket, which is what CI does.
+
 ## What this cannot do
 
 Not a limitation to discover later — the list is the design.
@@ -270,13 +291,16 @@ leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost
 leftspin bench [--live]       # two prompt layouts, measured
 leftspin describe             # the context, its hashes, tools and their modes
 leftspin config               # resolved provider, model, paths
+leftspin push                 # upload the context to a runtime as a new version
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
-`--shape`, `--max-steps`, `--max-cost`, `--json`, `-q`. `leftspin help` for the full text.
+`--shape`, `--max-steps`, `--max-cost`, `--iterations`, `--live`, `--json`, `-q`; `push` adds `--api`,
+`--app`, `--secret-key`, `--dry-run`. `leftspin help` for the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
-`LEFTSPIN_API_KEY`. A `.env` in the working directory is read if present.
+`LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`. A `.env` in the working directory is read if
+present.
 
 ## From source
 

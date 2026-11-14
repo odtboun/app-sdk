@@ -17,7 +17,7 @@ import { createInterface } from "node:readline/promises";
 
 import { CONTEXT_DIR, loadAppContext } from "./context/appcontext.ts";
 import { buildCachePlan } from "./context/packager.ts";
-import { isHarnessError } from "./errors.ts";
+import { HarnessError, isHarnessError } from "./errors.ts";
 import { bench, formatBenchReport } from "./eval/bench.ts";
 import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
@@ -41,6 +41,7 @@ Commands
   dev                     interactive loop against the same journal
   eval [name...]          run evals/*.jsonl
   bench                   prefix-cache benchmark: harness layout vs naive
+  push                    upload this app context to a runtime (leftspin push --app <id>)
   describe                print the app context and its hashes
   config                  print the resolved provider, model and paths
   help                    this text
@@ -58,6 +59,10 @@ Options
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
+  --api <url>             runtime base URL for push (default: LEFTSPIN_API, else localhost:8080)
+  --app <id>              app id for push
+  --secret-key <sk_…>     app secret for push (prefer LEFTSPIN_SECRET_KEY)
+  --dry-run               print what push would upload, send nothing
   --iterations <n>        bench: requests per layout (default 20)
   --live                  bench: use the real provider instead of the mock
   --json                  machine-readable output where it makes sense
@@ -67,12 +72,14 @@ Environment
   OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL
   ANTHROPIC_API_KEY / ANTHROPIC_MODEL
   LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
+  LEFTSPIN_API / LEFTSPIN_SECRET_KEY  (push)
   A .env file in the working directory is read if present.
 
 Examples
   leftspin init && leftspin run "find me a flight to Lisbon"
   OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
   leftspin eval && leftspin bench
+  leftspin push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
 `;
 
 interface Args {
@@ -94,6 +101,12 @@ const FLAGS_WITH_VALUES = new Set([
   "max-steps",
   "max-cost",
   "iterations",
+  // `push` talks to a runtime, so these three take values. A name missing from this
+  // set parses as the literal "true", which produces "Failed to parse URL from
+  // true/v1/admin/..." — confusing enough to be worth the comment.
+  "api",
+  "app",
+  "secret-key",
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -544,6 +557,82 @@ async function cmdBench(args: Args): Promise<number> {
   return 0;
 }
 
+async function cmdPush(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  const context = await loadAppContext(resolved.contextDir);
+  const plan = buildCachePlan(context, { input: "" }, { maxUserBlockChars: 4000 });
+
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? "http://localhost:8080").replace(/\/+$/, "");
+  const app = flag(args, "app");
+  const secret = flag(args, "secret-key") ?? env("LEFTSPIN_SECRET_KEY");
+  const dryRun = args.flags.has("dry-run");
+
+  // The runtime takes normalised JSON, not YAML: it has no YAML parser by design,
+  // so the file format stays a property of this side of the boundary. That is also
+  // why the spec is built from the *loaded* context — what is uploaded is exactly
+  // what `describe` printed, not a second reading of the same files.
+  const spec = {
+    system: context.systemPrompt,
+    policy: context.policy,
+    examples: context.examples,
+    tools: context.toolDecls.map((decl) => ({
+      name: decl.name,
+      description: decl.description,
+      schema: decl.schema,
+      mode: context.toolModes[decl.name] ?? "idempotent",
+      hot: decl.hot === true,
+    })),
+    playbooks: Object.fromEntries(context.playbooks),
+    model: context.model,
+  };
+
+  if (dryRun) {
+    process.stdout.write(`${JSON.stringify(spec, null, 2)}\n`);
+    process.stdout.write(
+      `\nprefix    ${plan.appPrefix.hash.slice(0, 16)} · ~${String(plan.appPrefix.tokensEst)} tokens · ${String(spec.tools.length)} tool(s)\n`,
+    );
+    return 0;
+  }
+
+  if (app === undefined) {
+    throw new HarnessError("config_invalid", "push needs --app <app-id> (or LEFTSPIN_APP)");
+  }
+  if (secret === undefined) {
+    throw new HarnessError("config_invalid", "push needs --secret-key sk_… (or LEFTSPIN_SECRET_KEY)");
+  }
+
+  const res = await fetch(`${api}/v1/admin/apps/${app}/context`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-secret-key": secret },
+    body: JSON.stringify({ spec, activate: true }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    process.stderr.write(`error [push_failed]: ${String(res.status)} ${text.slice(0, 400)}\n`);
+    return 1;
+  }
+
+  const body = JSON.parse(text) as {
+    version: number;
+    created: boolean;
+    active: boolean;
+    app_prefix_hash: string;
+    prefix_tokens_est: number;
+    tools_inline: number;
+    tools_declared: number;
+  };
+  process.stdout.write(
+    [
+      `pushed    ${String(body.version)}${body.created ? "" : " (unchanged — this exact context was already a version)"}${body.active ? " · active" : ""}`,
+      `prefix    ${body.app_prefix_hash.slice(0, 16)} · ~${String(body.prefix_tokens_est)} tokens`,
+      `tools     ${String(body.tools_inline)} inline, ${String(body.tools_declared)} declared`,
+      "",
+      "next      leftspin runs --app " + app + " — the run will record this version and prefix",
+    ].join("\n") + "\n",
+  );
+  return 0;
+}
+
 async function cmdDescribe(args: Args): Promise<number> {
   const resolved = await resolveAll(args);
   const context = await loadAppContext(resolved.contextDir);
@@ -618,6 +707,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdEval(args);
       case "bench":
         return await cmdBench(args);
+      case "push":
+        return await cmdPush(args);
       case "describe":
         return await cmdDescribe(args);
       case "config":

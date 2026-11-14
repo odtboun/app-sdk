@@ -165,3 +165,51 @@ test("a declared tool with no handler points at leftspin.config.ts", async () =>
     assert.match(stderr, /leftspin\.config\.ts/);
   });
 });
+
+test("push --dry-run prints the exact spec a runtime would receive, and sends nothing", async () => {
+  await withDir(async (dir) => {
+    assert.equal(run(["init"], dir).code, 0);
+    // No --app / --secret-key and no server: a dry run must still work offline and
+    // must not even try a socket. The runtime takes normalised JSON, so the spec is
+    // the contract — print it, assert its shape.
+    const { code, stdout, stderr } = run(["push", "--dry-run"], dir);
+    assert.equal(code, 0, stderr);
+
+    const spec = JSON.parse(stdout.slice(0, stdout.lastIndexOf("}") + 1));
+    assert.equal(typeof spec.system, "string");
+    assert.ok(spec.system.length > 0);
+    assert.equal(typeof spec.policy, "object");
+    assert.ok(Array.isArray(spec.tools));
+    for (const tool of spec.tools) {
+      assert.equal(typeof tool.name, "string");
+      assert.equal(typeof tool.schema, "object");
+      assert.ok(["idempotent", "reconcilable", "unreconcilable"].includes(tool.mode));
+    }
+    assert.match(stdout, /prefix\s+[0-9a-f]{16}/);
+  });
+});
+
+test("push without an app id is a usage error, not a crash", async () => {
+  await withDir(async (dir) => {
+    assert.equal(run(["init"], dir).code, 0);
+    const { code, stderr } = run(["push"], dir);
+    assert.equal(code, 1);
+    assert.match(stderr, /config_invalid/);
+    assert.match(stderr, /--app/);
+  });
+});
+
+test("push parses --api/--app/--secret-key as values, not as booleans", async () => {
+  await withDir(async (dir) => {
+    assert.equal(run(["init"], dir).code, 0);
+    // Unreachable port: the point is that the URL reached the client intact. A flag
+    // missing from FLAGS_WITH_VALUES becomes the literal "true" and fails here.
+    const { code, stderr } = run(
+      ["push", "--api", "http://127.0.0.1:9", "--app", "app_test", "--secret-key", "sk_test_x"],
+      dir,
+    );
+    assert.equal(code, 1);
+    assert.doesNotMatch(stderr, /Failed to parse URL/);
+    assert.match(stderr, /push_failed|fetch failed/i);
+  });
+});
