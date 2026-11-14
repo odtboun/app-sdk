@@ -137,6 +137,21 @@ test("config reports the provider it would use, without secrets", async () => {
   });
 });
 
+test("dev reads turns from stdin and reports each one", async () => {
+  await withDir(async (dir) => {
+    run(["init"], dir);
+    const result = spawnSync(process.execPath, [CLI, "dev"], {
+      cwd: dir,
+      encoding: "utf8",
+      input: "hello there\n/quit\n",
+      env: { ...process.env, NODE_NO_WARNINGS: "1", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", LEFTSPIN_PROVIDER: "" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /leftspin dev/);
+    assert.match(result.stdout, /cost \$/);
+  });
+});
+
 test("a declared tool with no handler points at leftspin.config.ts", async () => {
   await withDir(async (dir) => {
     run(["init"], dir);

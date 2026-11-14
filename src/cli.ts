@@ -461,21 +461,19 @@ async function cmdDev(args: Args): Promise<number> {
   const resolved = await resolveAll(args);
   if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
   const harness = await buildHarness(resolved, args);
-  process.stdout.write(`leftspin dev — ${resolved.providerName}, journal ${resolved.journalPath}\n(/quit to exit, /new to start a new run)\n\n`);
+  process.stdout.write(
+    `leftspin dev — ${resolved.providerName}, journal ${resolved.journalPath}\n(/quit to exit, /new for a fresh run)\n\n`,
+  );
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  // Iterating the interface, not `question()`: question() never settles once
+  // stdin closes, which hangs the process instead of exiting.
+  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   try {
-    for (;;) {
-      let line: string;
-      try {
-        line = await rl.question("> ");
-      } catch {
-        break;
-      }
-      const text = line.trim();
+    for await (const raw of rl) {
+      const text = raw.trim();
       if (text === "" || text === "/quit" || text === "/exit") break;
       if (text === "/new") {
-        process.stdout.write("ok, next turn starts a new run\n");
+        process.stdout.write("ok, the next turn starts a new run\n");
         continue;
       }
       const result = await harness.run(runInput(args, text), {
@@ -483,7 +481,7 @@ async function cmdDev(args: Args): Promise<number> {
           if (event.t === "text.delta") process.stdout.write(event.text);
         },
       });
-      process.stdout.write(`\n${metricsLine(result)}\n\n`);
+      process.stdout.write(`\n${metricsLine(result)}\n> `);
     }
   } finally {
     rl.close();

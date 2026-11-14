@@ -8,6 +8,7 @@ import { mockProvider, scriptedProvider, type MockTurn } from "../src/providers/
 import { memoryStore } from "../src/store/memory.ts";
 import type { ChatRequest, Event, Harness, Provider, Tool } from "../src/types.ts";
 import { idempotencyKey } from "../src/loop/tools.ts";
+import { canonicalJson, sha256Hex } from "../src/util/canonical.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/wander/leftspin", import.meta.url));
 
@@ -443,6 +444,7 @@ test("a resumed run replays committed steps instead of repeating them", async ()
   const journal = await store.getRun("run-1");
   assert.equal(journal?.results.length, 1);
   assert.equal(journal?.steps.length, 2);
+  assert.equal(resumed.steps.length, 2, "the result reports the whole run, not just this attempt");
 });
 
 test("resuming a run that already finished costs nothing", async () => {
@@ -627,6 +629,65 @@ test("the idempotency key survives a provider that invents new call ids", async 
 
   assert.equal(result.status, "ok");
   assert.equal(executions, 1);
+});
+
+test("journal.wireBytes records the exact prompt, and it reproduces the reported hash", async () => {
+  const store = memoryStore();
+  const context = defineAppContext({ systemPrompt: SYSTEM_PROMPT });
+  const { provider } = recording(scriptedProvider([{ text: "hi" }]));
+  const harness = await createHarness({ context, provider, store, journal: { wireBytes: true } });
+
+  const result = await harness.run({ input: "hello", user: { id: "u1", profile: { plan: "pro" } } });
+  const record = await store.getRun(result.runId);
+  assert.ok(record?.wireBytes !== undefined, "the sidecar should exist when it is switched on");
+
+  const parsed = JSON.parse(record.wireBytes) as {
+    version: number;
+    requests: Array<{ step: number; request: ChatRequest }>;
+  };
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.requests.length, 1);
+
+  const recorded = parsed.requests[0]?.request;
+  assert.ok(recorded !== undefined);
+  // The claim O11 makes: the recorded bytes reproduce the recorded hashes, so a
+  // cost change after a prompt edit is explainable rather than mysterious.
+  const [appPrefix, userBlock] = recorded.system;
+  assert.ok(appPrefix !== undefined && userBlock !== undefined, "app prefix plus the per-user block");
+  assert.equal(
+    sha256Hex(canonicalJson({ system: appPrefix.text, tools: recorded.tools ?? [] })),
+    result.metrics.appPrefixHash,
+  );
+  assert.equal(sha256Hex(userBlock.text), result.metrics.userBlockHash);
+  assert.equal(userBlock.breakpoint, true);
+  assert.match(recorded.messages.at(-1)?.content ?? "", /# Request\n\nhello/);
+});
+
+test("wireBytes is off by default, because it holds user content", async () => {
+  const store = memoryStore();
+  const { harness } = await harnessWith([{ text: "hi" }], { store });
+  const result = await harness.run({ input: "secret", user: { id: "u1" } });
+  const record = await store.getRun(result.runId);
+  assert.equal(record?.wireBytes, undefined);
+});
+
+test("journal.batchEvents: false still ends with a complete, ordered journal", async () => {
+  const store = memoryStore();
+  const context = defineAppContext({ systemPrompt: SYSTEM_PROMPT });
+  const { provider } = recording(scriptedProvider([{ text: "one" }, { text: "two" }]));
+  const harness = await createHarness({
+    context,
+    provider,
+    store,
+    tools: [searchTool],
+    journal: { batchEvents: false },
+  });
+
+  const result = await harness.run({ input: "hi" });
+  assert.equal(result.status, "ok");
+  const record = await store.getRun(result.runId, { events: true });
+  assert.equal(record?.events?.at(-1)?.t, "run.end");
+  assert.equal(record?.events?.filter((e) => e.t === "run.end").length, 1);
 });
 
 // ---------------------------------------------------------------------------

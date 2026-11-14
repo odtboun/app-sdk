@@ -149,6 +149,12 @@ export class AppHarness implements Harness {
     let terminalReason: string | undefined;
     let terminalOutput: unknown;
     const stepRecords: StepRecord[] = [];
+    /**
+     * O11: the exact bytes sent, when `journal.wireBytes` is on. This is the only
+     * way to explain "the same run cost 40% more after that prompt edit", and it
+     * is off by default because it holds user content.
+     */
+    const wire: Array<{ step: number; request: ChatRequest }> = [];
 
     const flush = async (): Promise<void> => {
       if (pending.length === 0) return;
@@ -207,6 +213,9 @@ export class AppHarness implements Harness {
         ...(reason === undefined ? {} : { reason }),
         ...(output === undefined ? {} : { output }),
         endedAt: this.now(),
+        ...(this.journal.wireBytes === true && wire.length > 0
+          ? { wireBytes: JSON.stringify({ version: 1, requests: wire }) }
+          : {}),
       });
     };
 
@@ -245,6 +254,16 @@ export class AppHarness implements Harness {
         }
       }
       step = totals.steps;
+      stepRecords.push(...prior.steps);
+      if (this.journal.wireBytes === true && prior.wireBytes !== undefined) {
+        // A resume keeps one record of the run, not one per attempt.
+        try {
+          const parsed = JSON.parse(prior.wireBytes) as { requests?: Array<{ step: number; request: ChatRequest }> };
+          if (Array.isArray(parsed.requests)) wire.push(...parsed.requests);
+        } catch {
+          // A corrupt sidecar must not stop the run; it only costs attribution.
+        }
+      }
       emit({
         t: "run.start",
         runId,
@@ -253,7 +272,6 @@ export class AppHarness implements Harness {
         appPrefixHash: plan.appPrefix.hash,
         userBlockHash: plan.userBlock?.hash ?? null,
       });
-      emit({ t: "text.delta", text: "" }); // no-op frame keeps replay consumers framed
     } else {
       await this.store.createRun({
         runId,
@@ -303,6 +321,7 @@ export class AppHarness implements Harness {
 
       emit({ t: "step.start", step });
       const request = this.buildRequest(plan, input, messages, loaded);
+      if (this.journal.wireBytes === true) wire.push({ step, request });
       const startedAt = this.now();
       let ttft: number | null = null;
       const streamed = { text: "", calls: new Map<number, { id?: string; name?: string; args: string }>() };
