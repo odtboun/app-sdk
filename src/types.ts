@@ -8,6 +8,7 @@
  *   2. Nothing here may describe behaviour that is not testable from `node --test`.
  */
 
+import type { BindingParams, BillingUnit, ModelBinding, ModelCapability } from "./media/bindings.ts";
 import type { MediaPricing } from "./media/pricing.ts";
 
 // ---------------------------------------------------------------------------
@@ -217,6 +218,49 @@ export interface MediaProvider {
   understandVideo(req: { attachment: Attachment; prompt: string; detailed?: boolean }): Promise<Transcription>;
   transcribe(req: { attachment: Attachment }): Promise<Transcription>;
   speak(req: { text: string; voice?: string }): Promise<MediaResult>;
+}
+
+/**
+ * One binding call, outside the model loop (`docs/MODEL_BINDINGS.md` §5).
+ *
+ * `attachment` is the input; `params` is what the caller knows that the
+ * attachment does not (an aspect, a duration, a voice). `binding` overrides the
+ * configured table for this call — the CLI's `--binding`, and the reason a model
+ * can be added without touching this package.
+ */
+export interface InvokeRequest {
+  prompt?: string;
+  attachment?: Attachment;
+  params?: BindingParams;
+  /** Resume a previous invoke: same id, same args, no second charge. */
+  runId?: string;
+  binding?: ModelBinding;
+}
+
+/**
+ * What one binding call produced. Text **or** bytes, never both, plus what it
+ * cost. The runtime's wire form is snake_case (`artifact_id`, `cost_micros`);
+ * this is its TypeScript spelling (§12 of `docs/MEDIA.md`).
+ */
+export interface InvokeResult {
+  /** The run this call was journaled under. Pass it back to replay instead of paying. */
+  runId: string;
+  capability: ModelCapability;
+  provider: string;
+  model: string;
+  unit: BillingUnit;
+  /** How many units were billed: images, seconds, minutes or thousands of characters. */
+  quantity: number;
+  costMicros: number;
+  /** Present when the model answers text. */
+  text?: string;
+  /** Present when it answers bytes: the artifact id the bytes were stored under. */
+  artifactId?: string;
+  mime?: string;
+  /** The vendor's own url for the result, when it answered with one. */
+  url?: string;
+  /** True when the journal already held this call and nothing was spent again. */
+  replayed: boolean;
 }
 
 /**
@@ -714,6 +758,21 @@ export interface HarnessOptions {
   frameExtractor?: FrameExtractor;
   /** Defaults from docs/MEDIA.md §8. Video understanding is priced per second of clip. */
   mediaPricing?: MediaPricing;
+  /**
+   * The binding table for `harness.invoke` (docs/MODEL_BINDINGS.md). One per
+   * capability; a later entry for the same capability replaces an earlier one, so
+   * an app's own bindings sit on top of the deployment's.
+   */
+  mediaBindings?: ModelBinding[];
+  /** Where a binding's relative endpoint resolves. Default `https://queue.fal.run`. */
+  mediaBaseUrl?: string;
+  /**
+   * Injected for tests, and for a provider with no HTTP surface: the mock answers
+   * `mock://` in-process. Default `globalThis.fetch`.
+   */
+  mediaFetch?: typeof fetch;
+  /** Where `auth.env` is read for a binding. Default `process.env`. */
+  env?: Record<string, string | undefined>;
   /** Defaults from docs/MEDIA.md §7. */
   mediaLimits?: Partial<MediaLimits>;
   /** Injected clock. Only ever used for timings and journal fields, never the prefix. */
@@ -726,6 +785,15 @@ export interface Harness {
   stream(input: RunInput, opts?: { signal?: AbortSignal }): AsyncIterable<Event>;
   /** O8: a nested loop on a cheap model, returning text only. */
   scout(task: string, opts?: { maxTokens?: number; signal?: AbortSignal }): Promise<string>;
+  /**
+   * One model binding, outside the model loop: the same journaled step a media
+   * tool gets, so a resumed run replays the artifact instead of paying twice, and
+   * `leftspin call` is this method with a print statement.
+   *
+   * Optional because a remote harness has to reach a runtime to do it — the local
+   * one always has it.
+   */
+  invoke?(capability: ModelCapability, request?: InvokeRequest): Promise<InvokeResult>;
   /** Release the journal handle. Optional because a MemoryStore has none. */
   close?(): void;
   /**

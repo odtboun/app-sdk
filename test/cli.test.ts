@@ -166,6 +166,66 @@ test("a declared tool with no handler points at leftspin.config.ts", async () =>
   });
 });
 
+test("call runs one binding: an artifact id and the cost the row charged", async () => {
+  await withDir(async (dir) => {
+    assert.equal(run(["init"], dir).code, 0);
+
+    // No model in the loop and no key: one binding, one artifact, one price.
+    const image = run(["call", "image", "a", "watercolour", "cat", "--json"], dir);
+    assert.equal(image.code, 0, image.stderr);
+    const out = JSON.parse(image.stdout) as {
+      artifact_id: string;
+      modality: string;
+      provider: string;
+      unit: string;
+      quantity: number;
+      cost_micros: number;
+    };
+    assert.match(out.artifact_id, /^att_[0-9a-f]{12}$/);
+    assert.equal(out.modality, "image");
+    assert.equal(out.provider, "mock");
+    assert.equal(out.unit, "image");
+    assert.equal(out.quantity, 1);
+    assert.equal(out.cost_micros, 3_000);
+
+    // A binding the library has never seen, on the command line, changes the price.
+    const custom = run(
+      [
+        "call",
+        "image",
+        "a cat",
+        "--binding",
+        JSON.stringify({
+          capability: "image",
+          provider: "acme",
+          model: "acme/paint-1",
+          endpoint: "mock://local/image",
+          transport: "sync",
+          auth: { header: "", scheme: "", env: "" },
+          fields: { prompt: "prompt" },
+          result_paths: ["images.0.url"],
+          unit: "image",
+          price_micros_per_unit: 7_000,
+        }),
+      ],
+      dir,
+    );
+    assert.equal(custom.code, 0, custom.stderr);
+    assert.match(custom.stdout, /acme\/acme\/paint-1 · image · 1 image · \$0\.007000/);
+
+    const unknown = run(["call", "telepathy", "hi"], dir);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.stderr, /unknown capability/);
+
+    // A clip is a file, but a binding takes a URL: without one, it refuses before
+    // the first fetch instead of sending bytes nobody can read.
+    const noUrl = run(["call", "video_understanding", "what happens?"], dir);
+    assert.equal(noUrl.code, 1);
+    assert.match(noUrl.stderr, /media_invalid/);
+    assert.match(noUrl.stderr, /needs a video attachment|reachable URL/);
+  });
+});
+
 test("push --dry-run prints the exact spec a runtime would receive, and sends nothing", async () => {
   await withDir(async (dir) => {
     assert.equal(run(["init"], dir).code, 0);

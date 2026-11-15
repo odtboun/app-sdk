@@ -151,3 +151,65 @@ suites assert formats and costs rather than trusting them.
   binding with code, and should be a `Tool` rather than a capability.
 - **Automatic model selection** (cheapest-that-works, fallback on 5xx). The table is explicit; routing
   between bindings is a separate decision.
+
+---
+
+## 9. Implementation notes (harness v1) — additive, not normative
+
+Recorded where §1–§8 left a choice to the implementation. Nothing above changes.
+
+1. **Field names.** The binding is §2's JSON verbatim: `src/media/bindings.ts` renames nothing, because
+   the document is what a binding *is*. The **result** is camelCase in TypeScript (`costMicros`,
+   `artifactId`, `price_micros_per_unit` stays as it is because it is part of the row). `leftspin call
+   --json` prints §5's snake_case terminal shape (`artifact_id`, `cost_micros`), and that JSON is the wire
+   form — same precedent as `docs/MEDIA.md` §12.1.
+2. **Two places for extras.** `fields.extras` is constants (a model pin, `enable_safety_checker`, a
+   language) — it is part of the row. `params.extras` is per-call vendor fields (`voice`, `seed`,
+   `negative_prompt`, `image_size`): the fixed vocabulary cannot name them, and a field name per vendor is
+   exactly the branch this design removes. Per-call wins over constant.
+3. **Duration, and what is billed.** `params.duration` is sent **verbatim** (Fal documents the string
+   `"5"`); `params.duration_sec` is the numeric form and is sent as a number. `params.bill_seconds` says
+   what to bill when that is not what is sent: an edit of a clip takes no duration field, but its output
+   length is what the vendor charges for (`docs/MEDIA.md` §6).
+4. **A result path resolves to a value, then to a string.** A path may land on a string (`output`), on an
+   object with `url` or `text` (`video: {url}`), or on a list of those (`images: [{url}]`); array indices
+   are written as dotted segments (`images.0.url`). A binary capability whose path resolves to something
+   that is not a URL is `media_provider_error`, not a filename.
+5. **Auth.** Header names are lower-cased on the way out — HTTP is case-insensitive and that is what
+   `fetch` sends. `deps.auth` (a key a caller already resolved, e.g. at provider construction) wins over
+   `auth.env`, so an adapter that validates its key at construction does not need it in the environment
+   too. A missing environment variable is `config_invalid` **before** the request, naming the variable.
+6. **Queue transport details.** The submit may answer `status_url`/`response_url` (Fal) or a bare
+   `request_id`, from which §4's `{endpoint}/requests/{id}/status` and `{endpoint}/requests/{id}` are
+   derived. Terminal statuses are `COMPLETED`, `SUCCEEDED`, `OK`; `FAILED`, `CANCELLED` and `ERROR` fail
+   with the vendor's status in the error. There is no retry and no fallback in v1 — §8 makes routing a
+   separate decision, and a 5xx is `media_provider_error`.
+7. **`mock://` is the one non-HTTP endpoint.** The mock's five defaults are `transport: "sync"`, no auth,
+   `endpoint: "mock://local/<capability>"`, and `mockBindingFetch` answers them in-process. It reads the
+   **body the executor built** and resolves the result URL to the bytes the provider produced, so a
+   binding whose field names are wrong fails offline exactly as it would against a real vendor. That is
+   what makes `leftspin call` work with no key, and what lets the offline suite assert formats and costs
+   rather than trust them.
+8. **`harness.invoke` is journaled at step `-2`** under the tool name `model.invoke`. Negative for
+   `docs/MEDIA.md` §12.9's reason: it costs money, so it belongs in the journal, but it is not a model
+   step, so it must never appear in the conversation a resume rebuilds. One intent is written before the
+   request and one result after it; the bytes go to the blob store under
+   `att_ + sha256("media:" + idempotencyKey)[0..12]`, never into the journal. A second invoke with the same
+   `runId` and arguments returns the journaled record with `replayed: true`; a retry after a failure
+   re-executes, which is the same policy a failed run has.
+9. **The pre-binding spec types still work.** `VideoUnderstandingSpec` and `VideoGenerationSpec` are
+   normalised into bindings (`falUnderstandingBinding`, `falVideoGenerationBinding`) and marked
+   `@deprecated` rather than removed. A spec's `textPath` is tried first, then `output`, then `text`, which
+   is what makes `fal-ai/marlin` work from a model id alone (`FAL_VIDEO_UNDERSTANDING_MODEL=fal-ai/marlin`).
+10. **Prices come from the adapter's table.** `falModelBindings()` fills `price_micros_per_unit` from
+    `MediaPricing` (`docs/MEDIA.md` §8), so an app that passes its own `pricing` still bills its own
+    numbers. A capability whose model is unset is **absent** from the table rather than defaulted to an
+    invented id (`docs/MEDIA.md` §12.8), and the error names the variable that would supply it.
+11. **Availability.** `summarizeBindings` reports `available: false` with a `reason` when the binding's
+    `auth.env` is unset: the local form of §5's `GET /v1/models`, so `leftspin describe` can always answer
+    "what can this deployment do" without trying a call.
+12. **One known divergence, on the runtime's side.** `crates/agentos/src/providers/binding.rs` spells the
+    same row with flat `auth_header` / `auth_env` / `auth_scheme` and `price_micros`, and sends
+    `duration_sec` as a number. §2's nested `auth` and `price_micros_per_unit` are the normative shape and
+    what this side implements; the runtime should move to it rather than the harness adopting the flat
+    spelling. Note 3 explains why the harness sends Fal's duration as a string.

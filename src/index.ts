@@ -6,7 +6,7 @@
  * requires an account.
  */
 
-export { createHarness, AppHarness, DEFAULT_LIMITS, type RunOptions } from "./loop/harness.ts";
+export { createHarness, AppHarness, DEFAULT_LIMITS, MODEL_INVOKE, type RunOptions } from "./loop/harness.ts";
 export { loadAppContext, defineAppContext, CONTEXT_DIR, TOOL_MODES } from "./context/appcontext.ts";
 export { buildCachePlan, HOT_TOOL_LIMIT, wireRecord, assertPrefixStable } from "./context/packager.ts";
 export { parseYaml, splitFrontmatter } from "./context/yaml.ts";
@@ -37,18 +37,58 @@ export { sqliteStore, type SqliteStoreOptions } from "./store/sqlite.ts";
 
 export {
   mockMediaProvider,
+  mockBindings,
+  mockBindingFetch,
   type MockMediaProvider,
   type MockMediaOptions,
 } from "./media/mock.ts";
 export {
   falMediaProvider,
+  falModelBindings,
+  falImageBinding,
+  falSttBinding,
+  falTtsBinding,
+  falUnderstandingBinding,
+  falVideoGenerationBinding,
   DEFAULT_VIDEO_GENERATION_SPEC,
   DEFAULT_VIDEO_UNDERSTANDING_SPEC,
   MARLIN_VIDEO_UNDERSTANDING_SPEC,
+  DEFAULT_VIDEO_GENERATION_BINDING,
+  DEFAULT_VIDEO_UNDERSTANDING_BINDING,
+  MARLIN_VIDEO_UNDERSTANDING_BINDING,
+  type FalBindingOptions,
   type FalOptions,
   type VideoGenerationSpec,
   type VideoUnderstandingSpec,
 } from "./media/fal.ts";
+export {
+  BILLING_UNITS,
+  DEFAULT_BILLED_SECONDS,
+  MODEL_CAPABILITIES,
+  assertBinding,
+  billedQuantity,
+  bindingBody,
+  bindingCostMicros,
+  bindingEndpoint,
+  bindingFor,
+  capabilityModality,
+  firstResultPath,
+  getPath,
+  invokeBinding,
+  mergeBindings,
+  summarizeBindings,
+  type BillingUnit,
+  type BindingAuth,
+  type BindingCtx,
+  type BindingDeps,
+  type BindingFields,
+  type BindingOutcome,
+  type BindingParams,
+  type BindingSummary,
+  type BindingTransport,
+  type ModelBinding,
+  type ModelCapability,
+} from "./media/bindings.ts";
 export {
   memoryBlobStore,
   directoryBlobStore,

@@ -4,8 +4,18 @@ import { loadAppContext } from "../context/appcontext.ts";
 import { buildCachePlan } from "../context/packager.ts";
 import { HarnessError, isHarnessError } from "../errors.ts";
 import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
+import {
+  assertBinding,
+  bindingFor,
+  capabilityModality,
+  invokeBinding,
+  mergeBindings,
+  type BillingUnit,
+  type ModelBinding,
+  type ModelCapability,
+} from "../media/bindings.ts";
 import { DEFAULT_MEDIA_PRICING, videoUnderstandingCostMicroUsd, type MediaPricing } from "../media/pricing.ts";
-import { VIDEO_DESCRIBE, mediaProvenance, mediaToolHandlers } from "../media/tools.ts";
+import { VIDEO_DESCRIBE, artifactId as artifactIdFor, mediaProvenance, mediaToolHandlers } from "../media/tools.ts";
 import { memoryStore } from "../store/memory.ts";
 import type {
   AppContext,
@@ -20,6 +30,8 @@ import type {
   Harness,
   HarnessLimits,
   HarnessOptions,
+  InvokeRequest,
+  InvokeResult,
   JournalOptions,
   MediaLimits,
   MediaProvider,
@@ -109,6 +121,18 @@ const DEFAULT_VIDEO_MS = 5_000;
 /** A description is tail text on every step, so it is bounded. */
 const MAX_DESCRIPTION_CHARS = 4_000;
 
+/**
+ * Where `harness.invoke` journals its one call.
+ *
+ * Negative for the same reason `video.describe` is (§12.9): it is not a model
+ * step — no provider call, no tokens, no place in the conversation — but it costs
+ * money, so it must be in the journal. `-2` keeps it out of `-1`'s slot.
+ */
+const INVOKE_STEP = -2;
+
+/** The tool name an invoke is recorded under, so a journal reader can find it. */
+export const MODEL_INVOKE = "model.invoke";
+
 export async function createHarness(options: HarnessOptions): Promise<Harness> {
   const ctx = typeof options.context === "string" ? await loadAppContext(options.context) : options.context;
   return new AppHarness(ctx, options);
@@ -132,6 +156,13 @@ export class AppHarness implements Harness {
   private readonly mediaLimits: MediaLimits;
   /** §8's table. Media cost is computed here, not guessed per provider. */
   private readonly mediaPricing: MediaPricing;
+  /** The binding table for `invoke` (docs/MODEL_BINDINGS.md); empty means "none configured". */
+  private readonly bindings: ModelBinding[];
+  private readonly mediaBaseUrl: string | undefined;
+  private readonly mediaFetch: typeof fetch | undefined;
+  private readonly env: Record<string, string | undefined> | undefined;
+  /** The prefix hash an out-of-loop invoke is journaled under. */
+  private readonly prefix: { hash: string; tokensEst: number };
 
   constructor(context: AppContext, options: HarnessOptions) {
     this.media = options.media;
@@ -139,6 +170,10 @@ export class AppHarness implements Harness {
     this.frameExtractor = options.frameExtractor;
     this.mediaLimits = { ...DEFAULT_MEDIA_LIMITS, ...options.mediaLimits };
     this.mediaPricing = options.mediaPricing ?? DEFAULT_MEDIA_PRICING;
+    this.bindings = mergeBindings(options.mediaBindings ?? []);
+    this.mediaBaseUrl = options.mediaBaseUrl;
+    this.mediaFetch = options.mediaFetch;
+    this.env = options.env;
 
     // Media tools are handlers only; their declarations are `tools/*.yaml` like
     // every other tool. So we register the four for the names the context
@@ -184,6 +219,7 @@ export class AppHarness implements Harness {
     // Building a plan with an empty tail validates the prefix and resolves the
     // tool layout, so a broken app context fails at construction, not at 2am.
     const probe = buildCachePlan(this.context, { input: "" }, { maxUserBlockChars: this.limits.maxUserBlockChars });
+    this.prefix = { hash: probe.appPrefix.hash, tokensEst: probe.appPrefix.tokensEst };
     this.runtime = buildToolRuntime(this.context, allTools, probe);
   }
 
@@ -802,6 +838,189 @@ export class AppHarness implements Harness {
   // -------------------------------------------------------------------------
 
   /**
+   * One model binding, outside the model loop (`MODEL_BINDINGS.md` §5) — but not
+   * outside the journal: one intent before the request, one result after it, at a
+   * **negative step** so a resume never reads it as a model step (the reason
+   * `video.describe` is at `-1`, MEDIA §12.9). The same `runId` and arguments
+   * replay the artifact instead of paying twice.
+   *
+   * The binding comes from `mediaBindings` or from the request; everything about
+   * the vendor lives there, so nothing in this file knows a model name.
+   */
+  async invoke(capability: ModelCapability, request: InvokeRequest = {}): Promise<InvokeResult> {
+    const binding = request.binding ?? bindingFor(this.bindings, capability);
+    if (binding === undefined) {
+      const known = this.bindings.map((b) => b.capability);
+      throw new HarnessError(
+        "media_unsupported",
+        `no binding for '${capability}': ${
+          known.length === 0
+            ? "pass `mediaBindings: [...]` to createHarness (docs/MODEL_BINDINGS.md §2)"
+            : `this harness has ${known.join(", ")}`
+        }`,
+        { capability },
+      );
+    }
+    assertBinding(binding);
+    if (binding.capability !== capability) {
+      throw new HarnessError(
+        "config_invalid",
+        `the binding passed for '${capability}' is a '${binding.capability}' binding (${binding.provider}/${binding.model}); a capability and a binding must agree`,
+        { capability, binding: binding.capability },
+      );
+    }
+
+    const runId = request.runId ?? randomUUID();
+    const attachment = request.attachment;
+    // The model is part of the identity: pointing the same request at a different
+    // vendor is a different call, and must not replay the first one's answer.
+    const args = {
+      capability,
+      provider: binding.provider,
+      model: binding.model,
+      prompt: request.prompt,
+      attachment: attachment?.id,
+      params: request.params,
+    };
+    const key = idempotencyKey(runId, INVOKE_STEP, MODEL_INVOKE, args);
+
+    const prior = await this.store.getRun(runId);
+    // A replay is checked before the intent is written, so a crash between the two
+    // writes re-calls at most once and is never recorded twice.
+    const recorded = prior?.results.find((result) => result.idempotencyKey === key && result.ok);
+    if (recorded !== undefined && isInvokeOutput(recorded.output)) {
+      return { ...toInvokeResult(recorded.output, runId), replayed: true };
+    }
+
+    if (prior === null) {
+      await this.store.createRun({
+        runId,
+        appId: this.appId,
+        shape: "media",
+        trigger: "user",
+        inputHash: hashValue(args),
+        appPrefixHash: this.prefix.hash,
+        userBlockHash: null,
+        prefixTokensEst: this.prefix.tokensEst,
+        model: binding.model,
+        startedAt: this.now(),
+        configHash: this.context.configHash,
+      });
+      await this.store.appendEvents(
+        runId,
+        [{ t: "run.start", runId, shape: "media", trigger: "user", appPrefixHash: this.prefix.hash, userBlockHash: null }],
+        this.now(),
+      );
+    }
+
+    const callId = `invoke_${key.slice(0, 8)}`;
+    await this.store.putIntent({
+      runId,
+      step: INVOKE_STEP,
+      callId,
+      tool: MODEL_INVOKE,
+      args,
+      argsHash: hashValue(args),
+      idempotencyKey: key,
+      createdAt: this.now(),
+    });
+
+    const startedAt = this.now();
+    let outcome: Awaited<ReturnType<typeof invokeBinding>>;
+    try {
+      outcome = await invokeBinding(
+        binding,
+        {
+          ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
+          ...(attachment === undefined ? {} : { attachment }),
+          ...(request.params === undefined ? {} : { params: request.params }),
+        },
+        {
+          fetch: this.mediaFetch ?? globalThis.fetch,
+          ...(this.mediaBaseUrl === undefined ? {} : { baseUrl: this.mediaBaseUrl }),
+          env: this.env ?? process.env,
+          // A binding call is a download too: "bytes out" is the artifact, and an
+          // id with no bytes behind it is not something a caller can show.
+          download: true,
+        },
+      );
+    } catch (e) {
+      // The intent stays and the result says it failed: a retry with the same run
+      // is a resume, not a second charge.
+      const failure = isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+      await this.store.putResult({
+        runId,
+        step: INVOKE_STEP,
+        callId,
+        tool: MODEL_INVOKE,
+        ok: false,
+        error: failure.code,
+        idempotencyKey: key,
+        durationMs: this.now() - startedAt,
+        createdAt: this.now(),
+      });
+      await this.store.finishRun(runId, { status: "error", reason: failure.code, endedAt: this.now() });
+      throw failure;
+    }
+
+    // Bytes never enter the journal: the artifact id does, and the bytes go where
+    // every other artifact goes.
+    const artifactId = outcome.bytes === undefined ? undefined : artifactIdFor(key);
+    if (artifactId !== undefined && outcome.bytes !== undefined) {
+      await this.blobs?.put?.(artifactId, outcome.bytes);
+    }
+    const output = {
+      capability,
+      provider: outcome.provider,
+      model: outcome.model,
+      unit: outcome.unit,
+      quantity: outcome.quantity,
+      costMicros: outcome.costMicros,
+      ...(outcome.text === undefined ? {} : { text: outcome.text }),
+      ...(artifactId === undefined ? {} : { artifactId }),
+      ...(outcome.mime === undefined ? {} : { mime: outcome.mime }),
+      ...(outcome.url === undefined ? {} : { url: outcome.url }),
+    };
+
+    await this.store.putResult({
+      runId,
+      step: INVOKE_STEP,
+      callId,
+      tool: MODEL_INVOKE,
+      ok: true,
+      output,
+      idempotencyKey: key,
+      durationMs: this.now() - startedAt,
+      createdAt: this.now(),
+    });
+
+    // One event for the money, on a fresh call only — a replay is not a charge.
+    const mediaId = artifactId ?? attachment?.id;
+    const events: Event[] = [];
+    if (mediaId !== undefined) {
+      events.push({
+        t: "media.generated",
+        data: {
+          id: mediaId,
+          modality: capabilityModality(capability, attachment),
+          mime: output.mime ?? attachment?.mime ?? "",
+          provider: outcome.provider,
+          model: outcome.model,
+          costMicroUsd: outcome.costMicros,
+          tool: MODEL_INVOKE,
+        },
+      });
+    }
+    events.push({ t: "run.end", status: "ok", output });
+    await this.store.appendEvents(runId, events, this.now());
+    await this.store.finishRun(runId, { status: "ok", output, endedAt: this.now() });
+
+    return { ...toInvokeResult(output, runId), replayed: false };
+  }
+
+  // -------------------------------------------------------------------------
+
+  /**
    * Video in, in the order docs/MEDIA.md §5 fixes (and it is a test, not a
    * comment):
    *
@@ -1207,6 +1426,50 @@ function abortOrHarnessError(e: unknown, signal: AbortSignal): HarnessError {
   if (signal.aborted) return new HarnessError("aborted", "run aborted");
   if (isHarnessError(e)) return e;
   return new HarnessError("provider_error", (e as Error).message ?? "provider failed", {}, { cause: e });
+}
+
+/** The journaled form of a binding result: what a replay reads back, and nothing else. */
+interface InvokeOutputRecord {
+  capability: ModelCapability;
+  provider: string;
+  model: string;
+  unit: BillingUnit;
+  quantity: number;
+  costMicros: number;
+  text?: string;
+  artifactId?: string;
+  mime?: string;
+  url?: string;
+}
+
+function isInvokeOutput(value: unknown): value is InvokeOutputRecord {
+  if (value === null || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record["capability"] === "string" &&
+    typeof record["provider"] === "string" &&
+    typeof record["model"] === "string" &&
+    typeof record["unit"] === "string" &&
+    typeof record["quantity"] === "number" &&
+    typeof record["costMicros"] === "number"
+  );
+}
+
+/** The public shape of a journaled invoke, so a replay returns what the first call did. */
+function toInvokeResult(output: InvokeOutputRecord, runId: string): Omit<InvokeResult, "replayed"> {
+  return {
+    runId,
+    capability: output.capability,
+    provider: output.provider,
+    model: output.model,
+    unit: output.unit,
+    quantity: output.quantity,
+    costMicros: output.costMicros,
+    ...(output.text === undefined ? {} : { text: output.text }),
+    ...(output.artifactId === undefined ? {} : { artifactId: output.artifactId }),
+    ...(output.mime === undefined ? {} : { mime: output.mime }),
+    ...(output.url === undefined ? {} : { url: output.url }),
+  };
 }
 
 /** The description inside a journaled `video.describe` result. */

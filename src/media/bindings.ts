@@ -1,0 +1,781 @@
+import { HarnessError } from "../errors.ts";
+import type { Attachment, Modality } from "../types.ts";
+
+/**
+ * Model bindings — one executor, any model, any modality.
+ *
+ * `docs/MODEL_BINDINGS.md` §2 is the normative shape and this file is its
+ * TypeScript form, field for field: the document's JSON *is* a binding, so nothing
+ * here renames it. Three rules make it scale: `sync` (one POST) and `queue`
+ * (submit → poll → fetch) are written once, so every vendor is a row; an unmapped
+ * field omits its key rather than sending `""`; and money is `quantity × price` in
+ * integer micro-dollars (`MEDIA.md` §8), rounded once.
+ */
+
+// ---------------------------------------------------------------------------
+// §2 The binding
+// ---------------------------------------------------------------------------
+
+/** What the app asks for. One binding per capability per app. */
+export type ModelCapability = "image" | "video" | "video_understanding" | "stt" | "tts";
+
+export const MODEL_CAPABILITIES: readonly ModelCapability[] = [
+  "image",
+  "video",
+  "video_understanding",
+  "stt",
+  "tts",
+] as const;
+
+/** `sync` = one POST; `queue` = submit → poll → fetch (Fal, most video APIs). */
+export type BindingTransport = "sync" | "queue";
+
+/** The unit the vendor bills in (`MEDIA.md` §8). */
+export type BillingUnit = "image" | "second" | "minute" | "kchar";
+
+export const BILLING_UNITS: readonly BillingUnit[] = ["image", "second", "minute", "kchar"] as const;
+
+/** How the key travels: read from `env` **at call time**, never stored. `header: ""` = no auth. */
+export interface BindingAuth {
+  header: string;
+  /** `Key` (Fal), `Bearer` (OpenAI-shaped), or `""` for a bare `x-api-key`. */
+  scheme: string;
+  /** Environment variable name. `""` when there is no key. */
+  env: string;
+}
+
+/**
+ * Semantic input → request field name. The keys are a fixed vocabulary: anything
+ * else is `extras`, and an input derived from an attachment is bespoke code.
+ */
+export interface BindingFields {
+  prompt?: string;
+  video_url?: string;
+  image_url?: string;
+  audio_url?: string;
+  duration?: string;
+  aspect?: string;
+  /** video understanding's `detailed_analysis`-style toggle. */
+  detailed?: string;
+  /** Literal fields merged into every body (model pins, language, safety flags). */
+  extras?: Record<string, unknown>;
+}
+
+/** One (provider, model, capability) in declarative form. snake_case is the contract. */
+export interface ModelBinding {
+  capability: ModelCapability;
+  provider: string;
+  model: string;
+  /** Absolute URL. Absent means `${base}/${model}` (default base: Fal's queue root). */
+  endpoint?: string;
+  transport: BindingTransport;
+  auth: BindingAuth;
+  fields: BindingFields;
+  /** Ordered dotted paths (`images.0.url`); the first that resolves wins. */
+  result_paths: string[];
+  unit: BillingUnit;
+  /** Integer micro-USD per unit. No float money. */
+  price_micros_per_unit: number;
+}
+
+/** §3: what a request puts in a binding. Never a free-form map. */
+export interface BindingParams {
+  /** Seconds of footage / audio, the numeric form. */
+  duration_sec?: number;
+  /**
+   * The vendor's own duration value, verbatim, and it wins over `duration_sec`.
+   * Fal documents a *string* here (`"5"`), which is why the two exist.
+   */
+  duration?: string | number;
+  aspect?: string;
+  detailed?: boolean;
+  /**
+   * What to bill, when it is not what is sent. A video edit bills its *output*
+   * length but the vendor takes no duration field, so the request cannot say it.
+   */
+  bill_seconds?: number;
+  /** Per-call literal fields, merged after the binding's own `fields.extras`. */
+  extras?: Record<string, unknown>;
+}
+
+export interface BindingCtx {
+  /** The caller's text: a question, a caption instruction, or the text to speak. */
+  prompt?: string;
+  /** `image`, `audio` or `video`, with a reachable `url` (or one `deps.getUrl` can mint). */
+  attachment?: Attachment;
+  params?: BindingParams;
+}
+
+/** `fetch` is injected so the path is testable offline; `getUrl` mints a signed url (§4). */
+export interface BindingDeps {
+  fetch: typeof fetch;
+  getUrl?: (attachment: Attachment) => string | undefined;
+  /** Where `auth.env` is read from. Default `process.env`. */
+  env?: Record<string, string | undefined>;
+  /**
+   * A credential the caller has already resolved (a constructor-time key). It
+   * wins over `auth.env`, so an adapter that validates its key at construction
+   * does not have to keep it in the environment too.
+   */
+  auth?: string;
+  /** Extra headers, merged over the binding's. Names are lowercased. */
+  headers?: Record<string, string>;
+  /** Where `${base}/${model}` resolves. Default `https://queue.fal.run`. */
+  baseUrl?: string;
+  /** Default 250 ms. */
+  pollIntervalMs?: number;
+  /** Default 120 attempts (~30 s at 250 ms). */
+  pollAttempts?: number;
+  /** Injected so a test never waits on a real timer. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Fetch the bytes behind a binary result, instead of returning only its url. */
+  download?: boolean;
+}
+
+/** The answer, plus what it cost. Text or bytes — never both. */
+export interface BindingOutcome {
+  /** When the model answers text (understanding, transcription). */
+  text?: string;
+  /** The bytes, when `deps.download` is on and the vendor answered with a url. */
+  bytes?: Uint8Array;
+  mime?: string;
+  /** The vendor's own url for the result (the artifact's address, not its id). */
+  url?: string;
+  provider: string;
+  model: string;
+  unit: BillingUnit;
+  quantity: number;
+  costMicros: number;
+  /** The response body the result paths were read from, for a field this binding cannot name. */
+  response: Record<string, unknown>;
+  /** Which `result_paths` entry resolved, for diagnosis. */
+  path?: string;
+}
+
+/** `MEDIA.md` §8 bills per second; a clip with no duration bills as 5 s, never 0. */
+export const DEFAULT_BILLED_SECONDS = 5;
+
+/** Capabilities whose answer is bytes. The rest answer text. */
+const BINARY: Record<ModelCapability, boolean> = {
+  image: true,
+  video: true,
+  video_understanding: false,
+  stt: false,
+  tts: true,
+};
+
+/** The input each capability needs, and the field that must carry it. */
+const INPUT: Record<ModelCapability, { modalities: Modality[]; required: boolean; field: keyof BindingFields }> = {
+  image: { modalities: ["image"], required: false, field: "image_url" },
+  video: { modalities: ["image", "video"], required: false, field: "video_url" },
+  video_understanding: { modalities: ["video"], required: true, field: "video_url" },
+  stt: { modalities: ["audio"], required: true, field: "audio_url" },
+  tts: { modalities: [], required: false, field: "prompt" },
+};
+
+/** Which body field receives an attachment of this modality, if the binding maps it. */
+function attachmentField(binding: ModelBinding, modality: Modality): string | undefined {
+  if (modality === "video") return binding.fields.video_url;
+  if (modality === "image") return binding.fields.image_url;
+  return binding.fields.audio_url;
+}
+
+// ---------------------------------------------------------------------------
+// Validation — strict at load, so a broken mapping never reaches a request
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmpty(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function describe(binding: Partial<ModelBinding>): string {
+  const model = nonEmpty(binding.model) ? binding.model : "(no model)";
+  const capability = nonEmpty(binding.capability) ? binding.capability : "(no capability)";
+  return `${String(capability)}/${String(model)}`;
+}
+
+/**
+ * A binding that cannot be executed is a startup error with the fix in its message
+ * (MEDIA §12.8 refuses to invent a model id; this refuses to invent a field).
+ */
+export function assertBinding(binding: ModelBinding): ModelBinding {
+  if (!isRecord(binding)) {
+    throw new HarnessError("config_invalid", "a model binding must be an object (docs/MODEL_BINDINGS.md §2)");
+  }
+  if (!MODEL_CAPABILITIES.includes(binding.capability)) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding capability '${String(binding.capability)}' is not one of ${MODEL_CAPABILITIES.join(", ")} (docs/MODEL_BINDINGS.md §2)`,
+      { capability: binding.capability },
+    );
+  }
+  for (const key of ["provider", "model"] as const) {
+    if (!nonEmpty(binding[key])) {
+      throw new HarnessError(
+        "config_invalid",
+        `binding ${describe(binding)} has no \`${key}\`; both \`provider\` and \`model\` are required`,
+        { binding },
+      );
+    }
+  }
+  if (binding.transport !== "sync" && binding.transport !== "queue") {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} has transport '${String(binding.transport)}'; expected 'sync' or 'queue'`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  if (binding.endpoint !== undefined) {
+    try {
+      new URL(binding.endpoint);
+    } catch {
+      throw new HarnessError(
+        "config_invalid",
+        `binding ${describe(binding)} has endpoint '${binding.endpoint}', which is not an absolute URL; omit it to use \`{base_url}/{model}\``,
+        { provider: binding.provider, model: binding.model },
+      );
+    }
+  }
+  const auth = binding.auth;
+  if (!isRecord(auth) || typeof auth.header !== "string" || typeof auth.scheme !== "string" || typeof auth.env !== "string") {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} needs \`auth: { header, scheme, env }\`; use \`{ "header": "", "scheme": "", "env": "" }\` for an unauthenticated endpoint`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  if (!isRecord(binding.fields)) {
+    throw new HarnessError("config_invalid", `binding ${describe(binding)} needs a \`fields\` object`, {
+      provider: binding.provider,
+      model: binding.model,
+    });
+  }
+  for (const [name, field] of Object.entries(binding.fields)) {
+    const ok = name === "extras" ? isRecord(field) : field === undefined || nonEmpty(field);
+    if (!ok) {
+      throw new HarnessError(
+        "config_invalid",
+        `binding ${describe(binding)}: \`fields.${name}\` must be a request field name (a non-empty string)${name === "extras" ? " or an object of literal fields" : ""}; omit it when the model takes no such input`,
+        { provider: binding.provider, model: binding.model, field: name },
+      );
+    }
+  }
+  // The mapping the capability cannot work without: a transcription binding that
+  // does not say where the audio goes would silently send nothing. An `image` or
+  // `video` binding may be text-only, so its optional input is not required here —
+  // `assertInput` asks only when an attachment is actually passed.
+  const rule = INPUT[binding.capability];
+  if (rule.required || binding.capability === "tts") {
+    const required = binding.capability === "tts" ? "prompt" : rule.field;
+    if (!nonEmpty(binding.fields[required])) {
+      throw new HarnessError(
+        "config_invalid",
+        `binding ${describe(binding)}: a '${binding.capability}' binding must say which request field carries its input (\`fields.${required}\`)`,
+        { provider: binding.provider, model: binding.model, capability: binding.capability },
+      );
+    }
+  }
+  if (!Array.isArray(binding.result_paths) || binding.result_paths.length === 0 || !binding.result_paths.every(nonEmpty)) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} needs \`result_paths\`: an ordered, non-empty list of dotted paths (e.g. ["output", "text"])`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  if (!BILLING_UNITS.includes(binding.unit)) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} has unit '${String(binding.unit)}'; expected one of ${BILLING_UNITS.join(", ")}`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  if (!Number.isInteger(binding.price_micros_per_unit) || binding.price_micros_per_unit < 0) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} needs \`price_micros_per_unit\` as a non-negative integer of micro-USD (integer money, never a float)`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  return binding;
+}
+
+/** §6: an app binding replaces the default for its capability wholesale. */
+export function mergeBindings(defaults: ModelBinding[], overrides: readonly ModelBinding[] = []): ModelBinding[] {
+  const byCapability = new Map<ModelCapability, ModelBinding>();
+  for (const binding of [...defaults, ...overrides]) {
+    assertBinding(binding);
+    byCapability.set(binding.capability, binding);
+  }
+  return [...byCapability.values()];
+}
+
+export function bindingFor(bindings: readonly ModelBinding[], capability: ModelCapability): ModelBinding | undefined {
+  return bindings.find((binding) => binding.capability === capability);
+}
+
+// ---------------------------------------------------------------------------
+// §3 / §4 Body, endpoint, transport
+// ---------------------------------------------------------------------------
+
+/** `{base_url}/{model}`, unless the binding names its own absolute endpoint. */
+export function bindingEndpoint(binding: ModelBinding, baseUrl = "https://queue.fal.run"): string {
+  if (nonEmpty(binding.endpoint)) return binding.endpoint as string;
+  return `${baseUrl.replace(/\/+$/, "")}/${binding.model}`;
+}
+
+function put(body: Record<string, unknown>, field: string | undefined, value: unknown): void {
+  if (!nonEmpty(field)) return;
+  if (value === undefined || value === null) return;
+  // An empty string is not a value: sending `{"prompt": ""}` is how a wrong field
+  // name turns into a model that answers nothing.
+  if (typeof value === "string" && value.trim() === "") return;
+  body[field as string] = value;
+}
+
+/** Mapped inputs, then `fields.extras`, then `params.extras` — most specific last. */
+export function bindingBody(binding: ModelBinding, ctx: BindingCtx): Record<string, unknown> {
+  const fields = binding.fields;
+  const params = ctx.params ?? {};
+  const body: Record<string, unknown> = {};
+
+  put(body, fields.prompt, ctx.prompt);
+  if (ctx.attachment !== undefined) {
+    put(body, attachmentField(binding, ctx.attachment.modality), ctx.attachment.url);
+  }
+  put(body, fields.duration, params.duration ?? params.duration_sec);
+  put(body, fields.aspect, params.aspect);
+  // A pass, not a value: `detailed: false` is the absence of the field.
+  put(body, fields.detailed, params.detailed === true ? true : undefined);
+
+  for (const [key, value] of Object.entries(fields.extras ?? {})) put(body, key, value);
+  for (const [key, value] of Object.entries(params.extras ?? {})) put(body, key, value);
+  return body;
+}
+
+/** Seconds the request asks for or carries, if any. */
+function explicitSeconds(ctx: BindingCtx): number | undefined {
+  const params = ctx.params ?? {};
+  if (typeof params.bill_seconds === "number" && Number.isFinite(params.bill_seconds)) {
+    return Math.max(0, params.bill_seconds);
+  }
+  if (typeof params.duration_sec === "number" && Number.isFinite(params.duration_sec)) {
+    return Math.max(0, params.duration_sec);
+  }
+  const verbatim = params.duration;
+  const parsed = typeof verbatim === "number" ? verbatim : typeof verbatim === "string" ? Number(verbatim) : Number.NaN;
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : undefined;
+}
+
+/** What to bill: the request's seconds, then the attachment's, then §8's 5 s floor. */
+export function billedQuantity(unit: BillingUnit, ctx: BindingCtx): number {
+  const attachment = ctx.attachment;
+  const known = attachment?.duration_ms !== undefined && attachment.duration_ms > 0 ? attachment.duration_ms : undefined;
+  switch (unit) {
+    case "image":
+      return 1;
+    case "second": {
+      const seconds = explicitSeconds(ctx);
+      if (seconds !== undefined) return seconds;
+      return known === undefined ? DEFAULT_BILLED_SECONDS : known / 1000;
+    }
+    case "minute": {
+      const seconds = explicitSeconds(ctx);
+      if (seconds !== undefined) return seconds / 60;
+      // A second is the floor: a transcription with no duration still cost a call.
+      return (known ?? 1_000) / 60_000;
+    }
+    case "kchar":
+      return (ctx.prompt ?? "").length / 1_000;
+  }
+}
+
+/** Integer micro-dollars: `quantity × price`, rounded once. */
+export function bindingCostMicros(unit: BillingUnit, priceMicrosPerUnit: number, quantity: number): number {
+  if (!BILLING_UNITS.includes(unit)) {
+    throw new HarnessError("config_invalid", `cannot price '${String(unit)}'; expected one of ${BILLING_UNITS.join(", ")}`);
+  }
+  return Math.round(Math.max(0, quantity) * priceMicrosPerUnit);
+}
+
+/** A dotted path read with array indices: `images.0.url`, `data.text`, `output`. */
+export function getPath(value: unknown, path: string): unknown {
+  let current: unknown = value;
+  for (const segment of path.split(".")) {
+    if (Array.isArray(current)) {
+      const index = Number(segment);
+      if (!Number.isInteger(index) || index < 0) return undefined;
+      current = current[index];
+      continue;
+    }
+    if (!isRecord(current)) return undefined;
+    current = current[segment];
+  }
+  return current;
+}
+
+/** The first path that resolves: a string, an object with `url`/`text`, or a list of those. */
+export function firstResultPath(
+  response: unknown,
+  paths: readonly string[],
+): { value: string; path: string } | undefined {
+  for (const path of paths) {
+    const resolved = asResultString(getPath(response, path));
+    if (resolved !== undefined) return { value: resolved, path };
+  }
+  return undefined;
+}
+
+function asResultString(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() === "" ? undefined : value;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = asResultString(item);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
+  if (isRecord(value)) return asResultString(value["url"]) ?? asResultString(value["text"]);
+  return undefined;
+}
+
+function looksLikeUrl(value: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
+}
+
+function defaultMime(capability: ModelCapability): string {
+  if (capability === "image") return "image/png";
+  if (capability === "video") return "video/mp4";
+  return "audio/wav";
+}
+
+// ---------------------------------------------------------------------------
+// The executor
+// ---------------------------------------------------------------------------
+
+function resolvedUrl(attachment: Attachment, deps: BindingDeps): string | undefined {
+  const direct = attachment.url;
+  if (nonEmpty(direct)) return direct;
+  const minted = deps.getUrl?.(attachment);
+  return nonEmpty(minted) ? minted : undefined;
+}
+
+/** §3, before the first fetch: wrong or missing modality is a typed error, not a 400. */
+function assertInput(binding: ModelBinding, ctx: BindingCtx): void {
+  const rule = INPUT[binding.capability];
+  const attachment = ctx.attachment;
+
+  if (attachment === undefined) {
+    if (!rule.required) return;
+    throw new HarnessError(
+      "media_invalid",
+      `binding ${describe(binding)} needs a ${rule.modalities.join("/")} attachment; none was passed — '${binding.capability}' cannot run without its input`,
+      { provider: binding.provider, model: binding.model, capability: binding.capability },
+    );
+  }
+
+  if (rule.modalities.length === 0) {
+    throw new HarnessError(
+      "media_invalid",
+      `binding ${describe(binding)} is '${binding.capability}' and takes text, not a ${attachment.modality} ('${attachment.id}')`,
+      { id: attachment.id, modality: attachment.modality, capability: binding.capability },
+    );
+  }
+  if (!rule.modalities.includes(attachment.modality)) {
+    throw new HarnessError(
+      "media_invalid",
+      `binding ${describe(binding)} is '${binding.capability}' and takes ${rule.modalities.join("/")}, not ${attachment.modality} ('${attachment.id}')`,
+      { id: attachment.id, modality: attachment.modality, capability: binding.capability },
+    );
+  }
+  if (!nonEmpty(attachmentField(binding, attachment.modality))) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} receives a ${attachment.modality} but maps no field for it; add \`fields.${rule.field}\``,
+      { provider: binding.provider, model: binding.model, modality: attachment.modality },
+    );
+  }
+}
+
+function requestHeaders(binding: ModelBinding, deps: BindingDeps): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const { header, scheme, env } = binding.auth;
+
+  if (nonEmpty(header)) {
+    const envName = nonEmpty(env) ? (env as string) : undefined;
+    const fromEnv = envName === undefined ? undefined : (deps.env ?? process.env)[envName];
+    const key = nonEmpty(deps.auth) ? (deps.auth as string) : nonEmpty(fromEnv) ? (fromEnv as string) : undefined;
+    if (key === undefined) {
+      throw new HarnessError(
+        "config_invalid",
+        `binding ${describe(binding)} reads its key from ${
+          envName === undefined ? "nowhere: its auth names no env var" : envName
+        }; set it (or pass \`auth\`), the request was not sent`,
+        { provider: binding.provider, model: binding.model, env: envName ?? null },
+      );
+    }
+    // Header names are case-insensitive, and lowercase is what `fetch` sends anyway.
+    headers[header.toLowerCase()] = nonEmpty(scheme) ? `${scheme as string} ${key}` : key;
+  }
+  for (const [name, value] of Object.entries(deps.headers ?? {})) headers[name.toLowerCase()] = value;
+  return headers;
+}
+
+async function safeText(response: Response): Promise<string> {
+  try {
+    return (await response.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+  } catch {
+    return "";
+  }
+}
+
+async function readObject(response: Response, binding: ModelBinding, what: string): Promise<Record<string, unknown>> {
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: ${what} for '${binding.model}' returned a body that is not JSON`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  if (!isRecord(parsed)) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: ${what} for '${binding.model}' returned ${Array.isArray(parsed) ? "a JSON array" : typeof parsed}, not an object`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+  return parsed;
+}
+
+async function post(url: string, body: unknown, headers: Record<string, string>, binding: ModelBinding, deps: BindingDeps): Promise<Record<string, unknown>> {
+  const response = await deps.fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  if (!response.ok) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: submit '${binding.model}' — HTTP ${String(response.status)} ${await safeText(response)}`,
+      { provider: binding.provider, model: binding.model, status: response.status },
+    );
+  }
+  return await readObject(response, binding, "submit");
+}
+
+/** One POST, answer in the response. */
+async function syncTransport(
+  endpoint: string,
+  body: unknown,
+  headers: Record<string, string>,
+  binding: ModelBinding,
+  deps: BindingDeps,
+): Promise<Record<string, unknown>> {
+  const response = await deps.fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
+  if (!response.ok) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: '${binding.model}' — HTTP ${String(response.status)} ${await safeText(response)}`,
+      { provider: binding.provider, model: binding.model, status: response.status },
+    );
+  }
+  return await readObject(response, binding, "response");
+}
+
+/** submit → poll → fetch: `status_url`/`response_url`, or §4's `request_id` shape. */
+async function queueTransport(
+  endpoint: string,
+  body: unknown,
+  headers: Record<string, string>,
+  binding: ModelBinding,
+  deps: BindingDeps,
+): Promise<Record<string, unknown>> {
+  const job = await post(endpoint, body, headers, binding, deps);
+  const requestId = typeof job["request_id"] === "string" ? job["request_id"] : undefined;
+  const statusUrl = typeof job["status_url"] === "string" ? job["status_url"] : requestId === undefined ? undefined : `${endpoint}/requests/${requestId}/status`;
+  const responseUrl = typeof job["response_url"] === "string" ? job["response_url"] : requestId === undefined ? undefined : `${endpoint}/requests/${requestId}`;
+  if (statusUrl === undefined || responseUrl === undefined) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: the queue response for '${binding.model}' carried neither status_url/response_url nor request_id`,
+      { provider: binding.provider, model: binding.model },
+    );
+  }
+
+  const pollAttempts = deps.pollAttempts ?? 120;
+  const pollIntervalMs = deps.pollIntervalMs ?? 250;
+  const sleep = deps.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  for (let attempt = 0; attempt < pollAttempts; attempt += 1) {
+    const poll = await deps.fetch(statusUrl, { headers });
+    if (!poll.ok) {
+      throw new HarnessError("media_provider_error", `${binding.provider}: poll — HTTP ${String(poll.status)}`, {
+        provider: binding.provider,
+        model: binding.model,
+        status: poll.status,
+      });
+    }
+    const status = String((await readObject(poll, binding, "status"))["status"] ?? "").toUpperCase();
+    if (status === "COMPLETED" || status === "SUCCEEDED" || status === "OK") {
+      const result = await deps.fetch(responseUrl, { headers });
+      if (!result.ok) {
+        throw new HarnessError("media_provider_error", `${binding.provider}: result — HTTP ${String(result.status)}`, {
+          provider: binding.provider,
+          model: binding.model,
+          status: result.status,
+        });
+      }
+      return await readObject(result, binding, "result");
+    }
+    if (status === "FAILED" || status === "CANCELLED" || status === "ERROR") {
+      throw new HarnessError("media_provider_error", `${binding.provider}: job ${status.toLowerCase()}`, {
+        provider: binding.provider,
+        model: binding.model,
+        status,
+      });
+    }
+    await sleep(pollIntervalMs);
+  }
+  throw new HarnessError(
+    "media_provider_error",
+    `${binding.provider}: '${binding.model}' did not finish in ${String(pollAttempts)} polls`,
+    { provider: binding.provider, model: binding.model },
+  );
+}
+
+async function downloadBytes(outcomeUrl: string, binding: ModelBinding, deps: BindingDeps): Promise<{ bytes: Uint8Array; mime: string }> {
+  const response = await deps.fetch(outcomeUrl);
+  if (!response.ok) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: '${binding.model}' answered with a url that could not be fetched — HTTP ${String(response.status)}`,
+      { provider: binding.provider, model: binding.model, status: response.status },
+    );
+  }
+  const declared = response.headers.get("content-type") ?? "";
+  const mime = declared.split(";")[0]?.trim();
+  return {
+    bytes: new Uint8Array(await response.arrayBuffer()),
+    mime: mime === undefined || mime === "" ? defaultMime(binding.capability) : mime,
+  };
+}
+
+/** Run one binding: `sync`/`queue`, result paths, micro-dollars — and no vendor. */
+export async function invokeBinding(
+  binding: ModelBinding,
+  ctx: BindingCtx,
+  deps: BindingDeps,
+): Promise<BindingOutcome> {
+  assertBinding(binding);
+  assertInput(binding, ctx);
+
+  const attachment = ctx.attachment;
+  if (attachment !== undefined) {
+    const url = resolvedUrl(attachment, deps);
+    if (url === undefined) {
+      const field = attachmentField(binding, attachment.modality) ?? "a url field";
+      throw new HarnessError(
+        "media_invalid",
+        `binding ${describe(binding)} needs a reachable URL for '${attachment.id}': ${attachment.modality} has none. ` +
+          `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${attachment.modality} (the runtime mints a signed artifact URL) and pass \`url\`, or supply \`getUrl\`.`,
+        { id: attachment.id, modality: attachment.modality, provider: binding.provider, fetched: 0 },
+      );
+    }
+    ctx = { ...ctx, attachment: { ...attachment, url } };
+  }
+
+  const body = bindingBody(binding, ctx);
+  const endpoint = bindingEndpoint(binding, deps.baseUrl);
+  const headers = requestHeaders(binding, deps);
+  const response =
+    binding.transport === "queue"
+      ? await queueTransport(endpoint, body, headers, binding, deps)
+      : await syncTransport(endpoint, body, headers, binding, deps);
+
+  const hit = firstResultPath(response, binding.result_paths);
+  if (hit === undefined) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: '${binding.model}' returned no value at any of ${binding.result_paths.join(", ")} — result_paths does not describe this vendor's response`,
+      { provider: binding.provider, model: binding.model, resultPaths: binding.result_paths },
+    );
+  }
+
+  const quantity = billedQuantity(binding.unit, ctx);
+  const costMicros = bindingCostMicros(binding.unit, binding.price_micros_per_unit, quantity);
+  const base = {
+    provider: binding.provider,
+    model: binding.model,
+    unit: binding.unit,
+    quantity,
+    costMicros,
+    response,
+    path: hit.path,
+  };
+
+  if (!BINARY[binding.capability]) return { ...base, text: hit.value };
+
+  if (!looksLikeUrl(hit.value)) {
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: '${binding.model}' is a '${binding.capability}' binding but '${hit.path}' resolved to '${hit.value.slice(0, 120)}', which is not a URL`,
+      { provider: binding.provider, model: binding.model, path: hit.path },
+    );
+  }
+  if (deps.download !== true) return { ...base, url: hit.value };
+  const { bytes, mime } = await downloadBytes(hit.value, binding, deps);
+  return { ...base, url: hit.value, bytes, mime };
+}
+
+/**
+ * The media kind a capability produces — or, for `stt` and `video_understanding`,
+ * the kind it read. Used for the `media.generated` event and the CLI's JSON, so
+ * one place decides it.
+ */
+export function capabilityModality(capability: ModelCapability, attachment?: Attachment): Modality {
+  switch (capability) {
+    case "image":
+      return "image";
+    case "video":
+      return "video";
+    case "tts":
+    case "stt":
+      return "audio";
+    case "video_understanding":
+      return attachment?.modality ?? "video";
+  }
+}
+
+/** The table `leftspin describe` prints — the local equivalent of `GET /v1/models`. */
+export interface BindingSummary {
+  capability: ModelCapability;
+  provider: string;
+  model: string;
+  transport: BindingTransport;
+  unit: BillingUnit;
+  price_micros_per_unit: number;
+  available: boolean;
+  reason: string | null;
+}
+
+export function summarizeBindings(
+  bindings: readonly ModelBinding[],
+  env: Record<string, string | undefined> = process.env,
+): BindingSummary[] {
+  return bindings.map((binding) => {
+    const envName = binding.auth.env;
+    const missing = nonEmpty(binding.auth.header) && nonEmpty(envName) && !nonEmpty(env[envName]);
+    return {
+      capability: binding.capability,
+      provider: binding.provider,
+      model: binding.model,
+      transport: binding.transport,
+      unit: binding.unit,
+      price_micros_per_unit: binding.price_micros_per_unit,
+      available: !missing,
+      reason: missing ? `missing ${envName}` : null,
+    };
+  });
+}

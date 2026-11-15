@@ -23,8 +23,18 @@ import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
 import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic, mp4DurationMs } from "./media/attachments.ts";
 import { directoryBlobStore, memoryBlobStore } from "./media/blobs.ts";
-import { falMediaProvider } from "./media/fal.ts";
-import { mockMediaProvider } from "./media/mock.ts";
+import {
+  MODEL_CAPABILITIES,
+  assertBinding,
+  capabilityModality,
+  summarizeBindings,
+  type BillingUnit,
+  type BindingParams,
+  type ModelBinding,
+  type ModelCapability,
+} from "./media/bindings.ts";
+import { falMediaProvider, falModelBindings } from "./media/fal.ts";
+import { mockBindingFetch, mockBindings, mockMediaProvider, type MockMediaProvider } from "./media/mock.ts";
 import { VIDEO_DESCRIBE } from "./media/tools.ts";
 import { MOCK_MEDIA, mockProvider } from "./providers/mock.ts";
 import { ANTHROPIC_MEDIA, anthropicProvider } from "./providers/anthropic.ts";
@@ -56,6 +66,7 @@ Commands
   run <input...>          one run, streamed to stdout, then a metrics line
   dev                     interactive loop against the same journal
   eval [name...]          run evals/*.jsonl
+  call <capability> "prompt"  one model binding: text, or an artifact id and its cost
   bench                   prefix-cache benchmark: harness layout vs naive
   push                    upload this app context to a runtime (leftspin push --app <id>)
   describe                print the app context and its hashes
@@ -79,6 +90,9 @@ Options
   --no-video-in           treat the text provider as video-blind, so --video goes
                           through the media provider (docs/MEDIA.md §5 route two)
   --media <name>          media provider: mock | fal | none (default mock)
+  --binding <json>        call: run this binding instead of the configured one
+  --param <key=value>     call: aspect=16:9, duration_sec=5, voice=…  (repeatable)
+  --url <url>             call: the reachable url for the attached file
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
@@ -107,6 +121,9 @@ Examples
   leftspin run "what is on this receipt?" --image ./receipt.png
   leftspin run "what happens in this clip?" --video ./clip.mp4 --no-video-in --media mock
   leftspin run "generate an image of a cat" --media mock
+  leftspin call video_understanding --video ./clip.mp4 "what happens in this clip?"
+  leftspin call image "a watercolour cat" --media mock
+  leftspin call stt --audio ./note.wav
   leftspin eval && leftspin bench
   leftspin push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
 `;
@@ -136,6 +153,10 @@ const FLAGS_WITH_VALUES = new Set([
   "audio",
   "video",
   "media",
+  // `call`: a custom binding, per-call params, and the url an attachment lives at.
+  "binding",
+  "param",
+  "url",
   // `push` talks to a runtime, so these three take values. A name missing from this
   // set parses as the literal "true", which produces "Failed to parse URL from
   // true/v1/admin/..." — confusing enough to be worth the comment.
@@ -363,7 +384,33 @@ function demoTools(evals: Map<string, number>): Tool[] {
   ];
 }
 
-async function buildHarness(resolved: Resolved, args: Args): Promise<AppHarness> {
+/**
+ * The binding table for the configured media provider.
+ *
+ * This is the whole "add a model without touching the library" story from the
+ * CLI's side: the defaults are a table, and `--binding` replaces one row. A
+ * deployment with no media provider has no bindings, and `call` says exactly
+ * that instead of failing somewhere inside a request.
+ */
+function configuredBindings(resolved: Resolved): ModelBinding[] {
+  if (resolved.mediaName === "mock") return mockBindings();
+  if (resolved.mediaName === "fal") return falModelBindings();
+  return [];
+}
+
+/** The mock has no HTTP surface: it answers `mock://` in-process. */
+function fetchForMedia(resolved: Resolved, attachments: Attachment[]): typeof fetch | undefined {
+  if (resolved.mediaName === "mock" && resolved.media !== undefined) {
+    return mockBindingFetch(resolved.media as MockMediaProvider, attachments);
+  }
+  return undefined;
+}
+
+async function buildHarness(
+  resolved: Resolved,
+  args: Args,
+  extra: { mediaBindings?: ModelBinding[]; mediaFetch?: typeof fetch } = {},
+): Promise<AppHarness> {
   const context = await loadAppContext(resolved.contextDir);
   const store = openStore(resolved.journalPath);
   const maxSteps = flagNumber(args, "max-steps");
@@ -376,6 +423,8 @@ async function buildHarness(resolved: Resolved, args: Args): Promise<AppHarness>
     tools: userTools,
     ...(resolved.media === undefined ? {} : { media: resolved.media }),
     blobs: resolved.blobs,
+    ...(extra.mediaBindings === undefined ? {} : { mediaBindings: extra.mediaBindings }),
+    ...(extra.mediaFetch === undefined ? {} : { mediaFetch: extra.mediaFetch }),
     ...(resolved.model === undefined ? {} : { model: { default: resolved.model } }),
     ...(maxSteps === undefined && maxCost === undefined
       ? {}
@@ -653,6 +702,147 @@ async function cmdRun(args: Args): Promise<number> {
   return result.status === "ok" ? 0 : 1;
 }
 
+/** `--param key=value`, repeatable, typed where the value obviously is. */
+function callParams(args: Args): BindingParams | undefined {
+  const params: BindingParams = {};
+  const extras: Record<string, unknown> = {};
+  const typed = (raw: string): string | number | boolean => {
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    const asNumber = Number(raw);
+    return raw.trim() !== "" && Number.isFinite(asNumber) ? asNumber : raw;
+  };
+  for (const entry of all(args, "param")) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) throw new Error(`--param expects key=value, got '${entry}'`);
+    const key = entry.slice(0, eq);
+    const value = typed(entry.slice(eq + 1));
+    if (key === "duration_sec" || key === "bill_seconds") params[key] = Number(value);
+    else if (key === "duration") params.duration = value as string | number;
+    else if (key === "aspect") params.aspect = String(value);
+    else if (key === "detailed") params.detailed = value === true;
+    else extras[key] = value;
+  }
+  if (Object.keys(extras).length > 0) params.extras = extras;
+  return Object.keys(params).length === 0 ? undefined : params;
+}
+
+/** A binding from `--binding <json>`: the whole vendor, on the command line. */
+function bindingFromFlag(raw: string | undefined): ModelBinding | undefined {
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (e) {
+    throw new HarnessError("config_invalid", `--binding is not JSON: ${(e as Error).message}`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HarnessError("config_invalid", "--binding must be a JSON object (docs/MODEL_BINDINGS.md §2)");
+  }
+  return assertBinding(parsed as ModelBinding);
+}
+
+/** `3`, `0.05`, `1` — a quantity a reader can check against the price beside it. */
+function quantityOf(value: number): string {
+  return String(Number(value.toFixed(3)));
+}
+
+/** "1 image", "3 seconds", "0.05 minutes" — the unit, in the sentence a human reads. */
+function unitLabel(unit: BillingUnit, quantity: number): string {
+  const [one, many]: [string, string] =
+    unit === "image" ? ["image", "images"] : unit === "second" ? ["second", "seconds"] : unit === "minute" ? ["minute", "minutes"] : ["kchar", "kchar"];
+  return quantity === 1 ? one : many;
+}
+
+/**
+ * `leftspin call <capability> "prompt"` — one binding call, printed.
+ *
+ * It goes through `harness.invoke`, so it is journaled like a media tool: the
+ * artifact lands in the blob store beside the journal, and the cost is the
+ * binding's own `unit × price`, not a guess. `--binding` replaces the row, which
+ * is the same thing an app does in `mediaBindings` — no code change either way.
+ */
+async function cmdCall(args: Args): Promise<number> {
+  const [raw, ...rest] = args.positional;
+  if (raw === undefined) throw new Error(`call needs a capability: ${MODEL_CAPABILITIES.join(" | ")}`);
+  if (!(MODEL_CAPABILITIES as readonly string[]).includes(raw)) {
+    throw new Error(`unknown capability '${raw}' (expected ${MODEL_CAPABILITIES.join(", ")})`);
+  }
+  const capability = raw as ModelCapability;
+  const prompt = rest.join(" ");
+  const resolved = await resolveAll(args);
+
+  const attachments = await attachmentsFromFlags(args);
+  if (attachments.length > 1) {
+    throw new HarnessError("media_invalid", "call takes at most one attachment (--image, --audio or --video)");
+  }
+  const declared = attachments[0];
+  // A binding takes a *url*, never bytes. The mock mints one for itself; any other
+  // provider needs `--url` (a runtime mints a signed artifact url), and without it
+  // the executor refuses before the first fetch — which is the point of the guard.
+  const url = flag(args, "url");
+  const attachment: Attachment | undefined =
+    declared === undefined
+      ? undefined
+      : {
+          ...declared,
+          ...(url !== undefined ? { url } : resolved.mediaName === "mock" ? { url: `mock://artifact/${declared.id}` } : {}),
+        };
+
+  const custom = bindingFromFlag(flag(args, "binding"));
+  const params = callParams(args);
+  const mediaFetch = fetchForMedia(resolved, attachment === undefined ? [] : [attachment]);
+  const harness = await buildHarness(resolved, args, {
+    ...(custom === undefined ? { mediaBindings: configuredBindings(resolved) } : {}),
+    ...(mediaFetch === undefined ? {} : { mediaFetch }),
+  });
+  const invoke = harness.invoke;
+  if (invoke === undefined) {
+    harness.close?.();
+    throw new HarnessError("media_unsupported", "this harness cannot invoke a binding");
+  }
+
+  const result = await invoke.call(harness, capability, {
+    ...(prompt === "" ? {} : { prompt }),
+    ...(attachment === undefined ? {} : { attachment }),
+    ...(params === undefined ? {} : { params }),
+    ...(custom === undefined ? {} : { binding: custom }),
+  });
+  harness.close?.();
+
+  if (args.flags.has("json")) {
+    // The runtime's terminal shape, docs/MODEL_BINDINGS.md §5.
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ...(result.text === undefined ? {} : { text: result.text }),
+          ...(result.artifactId === undefined ? {} : { artifact_id: result.artifactId }),
+          modality: capabilityModality(capability, attachment),
+          provider: result.provider,
+          model: result.model,
+          unit: result.unit,
+          quantity: result.quantity,
+          cost_micros: result.costMicros,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+
+  const money = `$${(result.costMicros / 1_000_000).toFixed(6)}`;
+  const lines = [
+    `${result.provider}/${result.model} · ${capability} · ${quantityOf(result.quantity)} ${unitLabel(result.unit, result.quantity)} · ${money}${result.replayed ? " · replayed" : ""}`,
+  ];
+  if (result.text !== undefined) lines.push(result.text);
+  if (result.artifactId !== undefined) {
+    lines.push(`artifact ${result.artifactId} ${result.mime ?? ""}${result.url === undefined ? "" : ` · ${result.url}`}`.trimEnd());
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
 async function cmdDev(args: Args): Promise<number> {
   const resolved = await resolveAll(args);
   if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
@@ -842,6 +1032,15 @@ function mediaCapabilityLine(name: string, capabilities: MediaCapabilities | und
   return `${name}: ${ops.length === 0 ? "no operations" : ops.join(" ")}${extra}`;
 }
 
+/** One line per binding: what a deployment can do, and what it costs per unit. */
+function bindingTable(bindings: ModelBinding[]): string[] {
+  if (bindings.length === 0) return ["  (none — configure a media provider, or pass mediaBindings)"];
+  return summarizeBindings(bindings).map((summary) => {
+    const availability = summary.available ? "" : `  unavailable (${summary.reason ?? "unknown"})`;
+    return `  ${summary.capability.padEnd(20)} ${`${summary.provider}/${summary.model}`.padEnd(38)} ${summary.transport.padEnd(6)} ${summary.unit.padEnd(7)} ${String(summary.price_micros_per_unit).padStart(6)} \u00b5$/unit${availability}`;
+  });
+}
+
 async function cmdDescribe(args: Args): Promise<number> {
   const resolved = await resolveAll(args);
   const context = await loadAppContext(resolved.contextDir);
@@ -865,6 +1064,8 @@ async function cmdDescribe(args: Args): Promise<number> {
     `          text: ${resolved.providerName} — ${inputCapabilityLine(resolved.provider)}`,
     `attached  ${String(attachments.length)}${attachments.length === 0 ? "" : ` (${attachments.map((a) => `${a.name ?? a.id} ${a.mime}`).join(", ")})`}`,
     "",
+    "bindings:  (the local equivalent of GET /v1/models — `leftspin call <capability>`)",
+    ...bindingTable(configuredBindings(resolved)),
     "tools:",
     ...context.toolDecls.map((decl) => {
       const mode = context.toolModes[decl.name] ?? "idempotent (default)";
@@ -878,7 +1079,10 @@ async function cmdDescribe(args: Args): Promise<number> {
     `evals:     ${context.evals.join(", ") || "(none)"}`,
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
-  if (args.flags.has("json")) process.stdout.write(`${JSON.stringify({ plan, context }, null, 2)}\n`);
+  if (args.flags.has("json")) {
+    const models = summarizeBindings(configuredBindings(resolved));
+    process.stdout.write(`${JSON.stringify({ plan, context, models }, null, 2)}\n`);
+  }
   return 0;
 }
 
@@ -925,6 +1129,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdDev(args);
       case "eval":
         return await cmdEval(args);
+      case "call":
+        return await cmdCall(args);
       case "bench":
         return await cmdBench(args);
       case "push":

@@ -1,5 +1,7 @@
-import type { MediaCapabilities, MediaProvider, MediaResult, VideoMode } from "../types.ts";
+import type { Attachment, MediaCapabilities, MediaProvider, MediaResult, VideoMode } from "../types.ts";
 import { sha256Hex } from "../util/canonical.ts";
+import { mimeFromMagic } from "./attachments.ts";
+import type { ModelBinding } from "./bindings.ts";
 import { DEFAULT_MEDIA_PRICING, imageCostMicroUsd, speechCostMicroUsd, type MediaPricing } from "./pricing.ts";
 import { encodeGif } from "./gif.ts";
 import { encodePng } from "./png.ts";
@@ -224,6 +226,183 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
       return result;
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// The mock, as a binding table — so "any model, any modality" is testable offline
+// ---------------------------------------------------------------------------
+
+/**
+ * The five capabilities as bindings (`MODEL_BINDINGS.md` §7). `mock://` is the one
+ * scheme `invokeBinding` never dials: `mockBindingFetch` answers it in-process, so
+ * the real executor runs with no socket, no key and no timer.
+ */
+export function mockBindings(pricing: MediaPricing = DEFAULT_MEDIA_PRICING): ModelBinding[] {
+  const shared = { provider: "mock", transport: "sync" as const, auth: { header: "", scheme: "", env: "" } };
+  const fields = {
+    prompt: "prompt",
+    video_url: "video_url",
+    image_url: "image_url",
+    audio_url: "audio_url",
+    duration: "duration",
+    aspect: "aspect",
+    detailed: "detailed",
+  };
+  return [
+    {
+      ...shared,
+      capability: "image",
+      model: "mock-png-v1",
+      endpoint: "mock://local/image",
+      fields: { prompt: fields.prompt, image_url: fields.image_url },
+      result_paths: ["images.0.url"],
+      unit: "image",
+      price_micros_per_unit: pricing.imageMicroUsd,
+    },
+    {
+      ...shared,
+      capability: "video",
+      model: "mock-gif-v1",
+      endpoint: "mock://local/video",
+      fields,
+      result_paths: ["video.url"],
+      unit: "second",
+      price_micros_per_unit: pricing.videoMicroUsdPerSecond,
+    },
+    {
+      ...shared,
+      capability: "video_understanding",
+      model: "mock-video-understanding-v1",
+      endpoint: "mock://local/video_understanding",
+      fields: { prompt: fields.prompt, video_url: fields.video_url, detailed: fields.detailed },
+      result_paths: ["output", "text"],
+      unit: "second",
+      price_micros_per_unit: pricing.videoUnderstandingMicroUsdPerSecond,
+    },
+    {
+      ...shared,
+      capability: "stt",
+      model: "mock-stt-v1",
+      endpoint: "mock://local/stt",
+      fields: { audio_url: fields.audio_url },
+      result_paths: ["text"],
+      unit: "minute",
+      price_micros_per_unit: pricing.transcriptionMicroUsdPerMinute,
+    },
+    {
+      ...shared,
+      capability: "tts",
+      model: "mock-wav-v1",
+      endpoint: "mock://local/tts",
+      fields: { prompt: "text" },
+      result_paths: ["audio.url"],
+      unit: "kchar",
+      price_micros_per_unit: pricing.speechMicroUsdPerKChar,
+    },
+  ];
+}
+
+function asText(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/**
+ * A `fetch` that speaks to this provider, so the mock is a vendor like any other:
+ * `POST mock://local/<capability>` answers the documented shape, `GET
+ * mock://artifact/<id>` the bytes. It reads the *body* the executor built, so a
+ * wrong field name fails offline exactly as it would online.
+ */
+export function mockBindingFetch(
+  provider: MockMediaProvider,
+  attachments: readonly Attachment[] = [],
+): typeof fetch {
+  const byUrl = new Map<string, Attachment>();
+  for (const attachment of attachments) {
+    if (attachment.url !== undefined) byUrl.set(attachment.url, attachment);
+  }
+  const json = (value: unknown): Response =>
+    new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+
+  const handle = async (url: string, init?: RequestInit): Promise<Response> => {
+    const artifact = /^mock:\/\/artifact\/(.+)$/.exec(url);
+    if (artifact !== null) {
+      const bytes = provider.read(artifact[1] as string);
+      if (bytes === undefined) return new Response("no such artifact", { status: 404 });
+      return new Response(bytes, {
+        status: 200,
+        headers: { "content-type": mimeFromMagic(bytes) ?? "application/octet-stream" },
+      });
+    }
+    if (!url.startsWith("mock://local/")) return new Response(`mock: unknown endpoint ${url}`, { status: 404 });
+
+    const capability = url.slice("mock://local/".length);
+    const body = typeof init?.body === "string" ? asRecord(JSON.parse(init.body) as unknown) : {};
+    const prompt = asText(body["prompt"]);
+    const artifactUrl = (id: string): string => `mock://artifact/${id}`;
+    const attachmentAt = (field: string): Attachment | undefined => {
+      const value = asText(body[field]);
+      return value === undefined ? undefined : byUrl.get(value);
+    };
+
+    if (capability === "image") {
+      const size = asRecord(body["image_size"]);
+      const width = typeof size["width"] === "number" ? size["width"] : undefined;
+      const height = typeof size["height"] === "number" ? size["height"] : undefined;
+      const result = await provider.generateImage({
+        prompt: prompt ?? "",
+        ...(width === undefined ? {} : { width }),
+        ...(height === undefined ? {} : { height }),
+      });
+      return json({ images: [{ url: artifactUrl(result.id), width: result.width, height: result.height }] });
+    }
+
+    if (capability === "video") {
+      const reference = attachmentAt("video_url") ?? attachmentAt("image_url");
+      const seconds = Number(body["duration"]);
+      const result = await provider.generateVideo({
+        prompt: prompt ?? "",
+        ...(Number.isFinite(seconds) && seconds > 0 ? { durationSec: seconds } : {}),
+        ...(asText(body["aspect"]) === undefined ? {} : { aspect: asText(body["aspect"]) as "16:9" | "9:16" | "1:1" }),
+        ...(reference === undefined ? {} : { reference }),
+      });
+      return json({ video: { url: artifactUrl(result.id), duration: (result.duration_ms ?? 0) / 1000 } });
+    }
+
+    if (capability === "video_understanding") {
+      const attachment = attachmentAt("video_url");
+      if (attachment === undefined) return new Response("mock: no clip at that url", { status: 404 });
+      const understanding = await provider.understandVideo({
+        attachment,
+        prompt: prompt ?? "",
+        ...(body["detailed"] === true ? { detailed: true } : {}),
+      });
+      return json({ output: understanding.text, duration: understanding.durationMs / 1000 });
+    }
+
+    if (capability === "stt") {
+      const attachment = attachmentAt("audio_url");
+      if (attachment === undefined) return new Response("mock: no audio at that url", { status: 404 });
+      const transcription = await provider.transcribe({ attachment });
+      return json({ text: transcription.text, duration: transcription.durationMs / 1000 });
+    }
+
+    if (capability === "tts") {
+      const result = await provider.speak({ text: prompt ?? "" });
+      return json({ audio: { url: artifactUrl(result.id), duration: (result.duration_ms ?? 0) / 1000 } });
+    }
+
+    return new Response(`mock: no capability '${capability}'`, { status: 404 });
+  };
+
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    return await handle(url, init);
+  };
+  return fetchImpl as typeof fetch;
 }
 
 /** Ids are content-addressed, so "same prompt ⇒ same bytes ⇒ same id". */

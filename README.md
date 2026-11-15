@@ -298,8 +298,8 @@ const harness = await createHarness({
 
 Fal takes `video_url`, not bytes, so the clip must carry a `url` the service can fetch; without one the
 call is `media_invalid` before any spend, naming the field. Which model, endpoint, field names and
-response path are all a binding (`VideoUnderstandingSpec`) — `fal-ai/marlin` is
-`{ ...DEFAULT, model: "fal-ai/marlin", textPath: "text" }`, not a second code path.
+response path are all a binding ([below](#any-model-any-modality)) — `fal-ai/marlin` differs in `model`
+and `result_paths: ["text"]`, not in a second code path.
 
 ### Generate, transcribe, speak
 
@@ -370,6 +370,65 @@ tail.
 The mock provider needs no key and no network, and its output is a **real file**: a decodable PNG, a
 valid RIFF/WAVE, a playable two-frame GIF89a. `test/media.test.ts` decodes all three with code written
 against the formats, so "the mock generates images" is a claim with bytes behind it.
+
+### Any model, any modality
+
+The provider classes above are a convenience. The mechanism is **one executor and a table**
+([`docs/MODEL_BINDINGS.md`](docs/MODEL_BINDINGS.md)): a row says where to POST, how the key travels,
+which request field receives which input, where the answer sits in the response, and what a unit costs.
+Adding a model is a row — not a release.
+
+```json
+{ "capability": "video_understanding", "provider": "fal", "model": "fal-ai/video-understanding",
+  "transport": "queue", "auth": { "header": "Authorization", "scheme": "Key", "env": "FAL_KEY" },
+  "fields": { "prompt": "prompt", "video_url": "video_url", "detailed": "detailed_analysis" },
+  "result_paths": ["output", "text"], "unit": "second", "price_micros_per_unit": 2000 }
+```
+
+`fields` maps semantic input (`prompt`, `video_url`, `image_url`, `audio_url`, `duration`, `aspect`,
+`detailed`) to the vendor's own field names; an input the row does not name is **omitted from the body**,
+never sent empty. `result_paths` is a list because vendors disagree (`{output}` vs `{text}`). `sync` is
+one POST; `queue` is submit → poll → fetch.
+
+```bash
+leftspin call video_understanding --video ./clip.mp4 "what happens in this clip?"
+```
+```
+mock/mock-video-understanding-v1 · video_understanding · 3 seconds · $0.006000
+clip.mp4 is a short clip with no audio track, described without decoding it. It is 3.0 s of video/mp4.
+```
+
+A vendor this package has never heard of — its own model, field names and price, in one flag:
+
+```bash
+leftspin call video_understanding --video ./clip.mp4 "what happens?" \
+  --binding '{"capability":"video_understanding","provider":"acme","model":"acme/vision-7b",
+    "endpoint":"mock://local/video_understanding","transport":"sync",
+    "auth":{"header":"","scheme":"","env":""},
+    "fields":{"prompt":"instruction","video_url":"video_url"},"result_paths":["output"],
+    "unit":"second","price_micros_per_unit":5000}'
+```
+```
+acme/acme/vision-7b · video_understanding · 3 seconds · $0.015000
+clip.mp4 is a short clip with no audio track, described without decoding it. It is 3.0 s of video/mp4.
+```
+
+In your backend it is the same table and the same executor, and the call is a journaled step — invoke
+twice with the same `runId` and it replays the artifact instead of spending again:
+
+```ts
+const harness = await createHarness({ context: "./leftspin", provider, mediaBindings: [binding] });
+const out = await harness.invoke("video_understanding", { prompt: "what happens?", attachment: clip });
+out.text;        // "…"
+out.costMicros;  // 6000 — 3 s × 2,000 µ$, from the row's unit and price
+```
+
+`leftspin describe` prints the table, the local equivalent of the runtime's `GET /v1/models`; a row whose
+key is missing shows as unavailable with the variable named. `test/bindings.test.ts` runs a made-up vendor
+with different field names, a dotted path into an array and a price per minute through the *same*
+`invokeBinding` as Fal, which is the proof that no vendor is a code path. What a binding deliberately
+cannot do — upload-then-call, OAuth, streaming, reranking, cheapest-that-works routing — is
+[§8](docs/MODEL_BINDINGS.md#8-not-in-v1).
 
 ## Benchmarks
 
@@ -467,6 +526,10 @@ Not a limitation to discover later — the list is the design.
   live verification is a manual step, and this README does not claim one.
 - **Keep media durable.** The harness writes attachment bytes only where you point it (`blobs`); the
   journal stores ids and metadata. Cross-machine media storage is the runtime's blob store.
+- **Speak every vendor's dialect.** A binding is a URL, a static header, a field map and a result path.
+  Upload-then-call vendors, OAuth or request signing, streaming output and model-specific
+  post-processing are out (`docs/MODEL_BINDINGS.md` §8) — the first two need a new transport, the last
+  two are a `Tool` with code.
 
 ## Requirements and defaults
 
@@ -489,6 +552,7 @@ leftspin init [dir]           # scaffold leftspin/ (never overwrites a prompt)
 leftspin run "<input>"        # one run, streamed, then a metrics line
 leftspin dev                  # interactive loop
 leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
+leftspin call <capability>    # one model binding: text, or an artifact id and its cost
 leftspin bench [--live]       # two prompt layouts, measured
 leftspin describe             # the context, its hashes, tools and their modes
 leftspin config               # resolved provider, model, paths
@@ -497,8 +561,8 @@ leftspin push                 # upload the context to a runtime as a new version
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
 `--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
-`--live`, `--json`, `-q`; `push` adds `--api`, `--app`, `--secret-key`, `--dry-run`. `leftspin help` for
-the full text.
+`--live`, `--json`, `-q`; `call` adds `--binding`, `--param`, `--url`; `push` adds `--api`, `--app`,
+`--secret-key`, `--dry-run`. `leftspin help` for the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
 `LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`, `LEFTSPIN_MEDIA` (`mock | fal | none`), and for
