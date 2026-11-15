@@ -1,9 +1,10 @@
 /**
  * Tool handlers for the Boarding Pass example.
  *
- * The declarations live in `leftspin/tools/*.yaml` and the harness refuses to
- * start if this file disagrees with them — the YAML is what the model sees, so
- * there is exactly one copy of each schema.
+ * The declarations live in `leftspin/tools/*.yaml`, and they are the only copy of
+ * each schema: the model is shown the file and arguments are validated against it,
+ * so these handlers carry behaviour and nothing else. (If one of them did carry a
+ * `schema`, it would be ignored — the file always wins.)
  */
 import type { Tool } from "../../src/index.ts";
 
@@ -14,18 +15,6 @@ const FLIGHTS = [
 
 const searchFlights: Tool = {
   name: "search_flights",
-  description: "Find flights between two cities on a date",
-  mode: "idempotent",
-  schema: {
-    type: "object",
-    properties: {
-      from: { type: "string", description: "origin city, e.g. Istanbul" },
-      to: { type: "string", description: "destination city, e.g. Lisbon" },
-      date: { type: "string", description: "departure date, YYYY-MM-DD" },
-    },
-    required: ["from", "to"],
-    additionalProperties: false,
-  },
   async run(args) {
     const { from, to, date } = args as { from: string; to: string; date?: string };
     const matches = FLIGHTS.filter(
@@ -43,17 +32,6 @@ const booked: string[] = [];
 
 const bookSeat: Tool = {
   name: "book_seat",
-  description: "Book one seat on a flight for a named passenger. Charges the card on file.",
-  mode: "unreconcilable",
-  schema: {
-    type: "object",
-    properties: {
-      flight_id: { type: "string", description: "id returned by search_flights" },
-      passenger: { type: "string", description: "full name on the booking" },
-    },
-    required: ["flight_id", "passenger"],
-    additionalProperties: false,
-  },
   async run(args, ctx) {
     const { flight_id, passenger } = args as { flight_id: string; passenger: string };
     // A real app posts to its own API here, with ctx.idempotencyKey as the

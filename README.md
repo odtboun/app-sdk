@@ -130,9 +130,10 @@ You are the booking assistant inside Boarding Pass…
 
 ## Tools and the three modes of a side effect
 
-A declaration is what the model sees; a handler is what runs. If they disagree the harness refuses to
-start — a model calling a tool whose schema says one thing while the handler reads another is how an
-app ships a button that silently does nothing.
+A declaration is what the model sees; a handler is what runs. There is exactly one schema in the
+project — the file — and arguments are validated against it, so a handler does not carry a second copy:
+the fields it does carry are ignored, and the declaration wins. That is the difference between "fail
+closed" and "ask every author to maintain two copies that must never drift".
 
 ```ts
 // leftspin.config.ts — the same file your backend imports

@@ -15,9 +15,11 @@ fact decides most of the rules below.
 4. **The step record is written after its tools ran.** Writing it earlier makes a crash look like a
    completed step whose side effects never happened. `ARCHITECTURE.md` §2 has the ordering and §3 the
    four crash windows.
-5. **Fail closed.** An unsupported JSON Schema keyword, an unknown tool mode, a handler that disagrees
-   with its declaration — each is a startup error whose message says how to fix it. Never a silently
-   ignored field.
+5. **Fail closed.** An unsupported JSON Schema keyword, an unknown tool mode, a declared tool with no
+   handler, a handler with neither declaration nor schema — each is a startup error whose message says
+   how to fix it. Never a silently ignored field. One deliberate exception: a handler may carry a stale
+   `schema`/`description`/`mode` copy, which is **ignored** because the declaration is what the model
+   sees and what arguments are validated against — that is one copy instead of two that must agree.
 6. **Every behaviour ships with the test that would have caught its absence**, and for anything real
    that test is behavioural — effect counts, hashes, event counts — not a response code.
 7. **Do not weaken the honesty sections.** `README.md → "What this cannot do"` and `ARCHITECTURE.md §10`
@@ -84,6 +86,7 @@ test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decode
 | An unsupported modality fails before the fetch, naming modality and provider | `media.test.ts` |
 | A resumed run replays the artifact instead of regenerating | `media-tools.test.ts` |
 | An attachment name cannot open a new prompt section | `media.test.ts` |
+| One copy of each schema: a stale handler copy is ignored, the declaration wins | `harness.test.ts` |
 | A vendor with different field names needs config, not code | `bindings.test.ts` (made-up binding) |
 | A binding with no credential fails before any request | `bindings.test.ts` |
 | `harness.invoke` is journaled once; a resume does not pay twice | `bindings.test.ts` |

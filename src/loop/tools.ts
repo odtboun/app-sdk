@@ -1,6 +1,6 @@
 import { HarnessError } from "../errors.ts";
 import type { AppContext, CachePlan, Tool, ToolCtx, ToolMode, ToolSchema } from "../types.ts";
-import { canonicalJson, hashValue } from "../util/canonical.ts";
+import { hashValue } from "../util/canonical.ts";
 import { assertSupportedSchema } from "./validate.ts";
 
 /**
@@ -26,8 +26,11 @@ export interface ToolRuntime {
   inline: ToolSchema[];
   /** Declarations reachable through `load_tool` in this run. */
   catalogued: ToolSchema[];
-  /** Synthetic tool, present only when something is catalogued. */
-  loader: Tool | null;
+  /**
+   * Synthetic tool, present only when something is catalogued. Its declaration is
+   * generated here, so unlike a user handler it always has a description and schema.
+   */
+  loader: (Tool & { description: string; schema: Record<string, unknown> }) | null;
   /** Every declaration by name, including catalogued ones. */
   decls: Map<string, ToolSchema>;
 }
@@ -74,38 +77,29 @@ export function buildToolRuntime(ctx: AppContext, tools: Tool[], plan: CachePlan
 
   const bindings = new Map<string, ToolBinding>();
   for (const [name, tool] of byName) {
-    const decl = decls.get(name) ?? {
-      name,
-      description: tool.description,
-      schema: tool.schema,
-    };
-
-    if (strict) {
-      if (canonicalJson(tool.schema) !== canonicalJson(decl.schema)) {
-        throw new HarnessError(
-          "config_invalid",
-          `tools/${name}.yaml and the registered handler disagree about the schema. The declaration is what the model sees, so there is exactly one copy: keep it in the YAML.`,
-          { tool: name },
-        );
-      }
-      if (tool.description.trim() !== decl.description.trim()) {
-        throw new HarnessError(
-          "config_invalid",
-          `tools/${name}.yaml and the registered handler disagree about the description. Keep the description in the YAML.`,
-          { tool: name },
-        );
-      }
-      const declaredMode = ctx.toolModes[name];
-      if (declaredMode !== undefined && declaredMode !== tool.mode) {
-        throw new HarnessError(
-          "config_invalid",
-          `tools/${name}.yaml declares mode '${declaredMode}' but the handler says '${tool.mode}'. The mode decides what happens after a crash, so the two cannot differ.`,
-          { tool: name },
-        );
-      }
+    // The declaration is the schema the model sees *and* the one arguments are
+    // validated against (`binding.decl.schema`). So when a declaration exists, a
+    // second copy on the handler is dead weight — it can only ever be wrong, never
+    // used. The handler supplies behaviour (run/reconcile) and nothing else; a stale
+    // copy is ignored rather than treated as a fatal disagreement.
+    const declared = decls.get(name);
+    if (declared === undefined && (tool.schema === undefined || tool.description === undefined)) {
+      throw new HarnessError(
+        "config_invalid",
+        `handler '${name}' has no tools/${name}.yaml declaration, so it must carry its own \`description\` and \`schema\` — a tool the model can call needs a schema from somewhere.`,
+        { tool: name },
+      );
     }
+    const decl = declared ?? {
+      name,
+      description: tool.description as string,
+      schema: tool.schema as Record<string, unknown>,
+    };
+    // The file decides the mode when it declares one: the mode is what happens after a
+    // crash, and the operator is the one who can answer that.
+    const mode = ctx.toolModes[name] ?? tool.mode ?? "idempotent";
 
-    if (tool.mode === "reconcilable" && typeof tool.reconcile !== "function") {
+    if (mode === "reconcilable" && typeof tool.reconcile !== "function") {
       throw new HarnessError(
         "config_invalid",
         `tool '${name}' declares mode 'reconcilable' but has no reconcile(key). Either implement it or mark the tool 'unreconcilable'.`,
@@ -114,7 +108,7 @@ export function buildToolRuntime(ctx: AppContext, tools: Tool[], plan: CachePlan
     }
 
     assertSupportedSchema(decl.schema, `tools/${name}`);
-    bindings.set(name, { name, tool, decl, mode: tool.mode });
+    bindings.set(name, { name, tool, decl, mode });
   }
 
   const inline = [...bindings.values()]
@@ -138,7 +132,7 @@ export function buildToolRuntime(ctx: AppContext, tools: Tool[], plan: CachePlan
  * this run only — the app prefix never changes, so one app's cache stays hot for
  * every other user.
  */
-function makeLoader(catalogued: ToolSchema[]): Tool {
+function makeLoader(catalogued: ToolSchema[]): Tool & { description: string; schema: Record<string, unknown> } {
   const available = new Map(catalogued.map((d) => [d.name, d]));
   return {
     name: LOAD_TOOL,

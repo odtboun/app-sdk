@@ -556,9 +556,19 @@ export interface ToolCtx {
 
 export interface Tool {
   name: string;
-  description: string;
-  schema: Record<string, unknown>;
-  mode: ToolMode;
+  /**
+   * Required only when the tool has **no** `tools/<name>.yaml` declaration (a
+   * programmatic context). When a declaration exists it is the single source of truth
+   * for what the model sees and for argument validation, and these are ignored — a
+   * handler carries behaviour, not a second copy of the schema.
+   */
+  description?: string;
+  schema?: Record<string, unknown>;
+  /**
+   * Only used when the declaration does not set one (and required for a programmatic
+   * tool, where there is no file). Defaults to `idempotent`.
+   */
+  mode?: ToolMode;
   /** Default 10s. Enforced by the harness, not trusted from the tool. */
   timeoutMs?: number;
   run(args: unknown, ctx: ToolCtx): Promise<unknown>;

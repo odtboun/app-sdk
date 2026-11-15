@@ -356,8 +356,8 @@ test("load_tool fetches a catalogued schema into the tail without changing the p
     systemPrompt: "ten tools, two hot",
     tools: tools.map((t, i) => ({
       name: t.name,
-      description: t.description,
-      schema: t.schema,
+      description: t.description as string,
+      schema: t.schema as Record<string, unknown>,
       ...(i < 2 ? { hot: true } : {}),
     })),
   });
@@ -727,18 +727,52 @@ test("a directory context runs when its handlers agree with the declarations", a
   assert.equal(result.output, "cancelled");
 });
 
-test("a handler that disagrees with its declaration is refused at construction", async () => {
+test("a handler's stale schema is ignored: the declaration decides what the model sees", async () => {
+  // One copy, and it is the file. A handler that carries a drifted schema (or a stale
+  // description) must not be able to change what the model is told or which arguments
+  // are accepted — so it is ignored, not fatal. Fatal would mean maintaining two copies
+  // of every schema, which is the drift this is meant to prevent.
   const context = await loadAppContext(FIXTURE);
-  const handlers: Tool[] = context.toolDecls.map((decl) => ({
+  const drifted: Tool[] = context.toolDecls.map((decl) => ({
     name: decl.name,
     description: `${decl.description} (edited in code)`,
-    schema: decl.schema,
+    schema: { type: "object", properties: { nothing: { type: "string" } }, required: ["nothing"] },
     mode: "idempotent",
-    run: async () => null,
+    run: async () => ({ ok: true }),
+    reconcile: async () => undefined,
   }));
+  const harness = await createHarness({
+    context: FIXTURE,
+    provider: mockProvider(),
+    tools: drifted,
+    store: memoryStore(),
+  });
+  const result = await harness.run({ input: "find me a flight to Lisbon" });
+  assert.equal(result.status, "ok", result.reason ?? "");
+  // The model was told about the declared tool, and called it with the declared
+  // argument — the drifted `nothing` field never existed as far as the loop is concerned.
+  const calls = result.events.filter((e): e is Extract<Event, { t: "tool.call" }> => e.t === "tool.call");
+  assert.equal(calls.length, 1);
+  const declaredNames = context.toolDecls.map((d) => d.name);
+  assert.ok(declaredNames.includes(calls[0]?.name ?? ""), "a declared tool was called");
+  // The drifted `nothing` field never existed as far as the loop is concerned: the
+  // model was given the declared schema and called with declared arguments.
+  assert.ok(!Object.hasOwn(calls[0]?.args as object, "nothing"));
+  const required = context.toolDecls.find((d) => d.name === calls[0]?.name)?.schema["required"];
+  for (const key of (required as string[] | undefined) ?? []) {
+    assert.ok(Object.hasOwn(calls[0]?.args as object, key), `declared required argument '${key}' was sent`);
+  }
+  await harness.close?.();
+});
+
+test("a handler with no declaration and no schema is refused", async () => {
   await assert.rejects(
-    createHarness({ context: FIXTURE, provider: mockProvider(), tools: handlers }),
-    /disagree about the description/,
+    createHarness({
+      context: defineAppContext({ systemPrompt: "no schema anywhere" }),
+      provider: mockProvider(),
+      tools: [{ name: "ghost", mode: "idempotent", run: async () => null } as Tool],
+    }),
+    /needs a schema from somewhere/,
   );
 });
 
@@ -746,19 +780,17 @@ test("a declaration with no handler is refused, naming the file", async () => {
   await assert.rejects(createHarness({ context: FIXTURE, provider: mockProvider(), tools: [] }), /tools\/cancel_booking.yaml/);
 });
 
-test("a declared mode that differs from the handler's is refused", async () => {
+test("the declared mode wins over the handler's", async () => {
   const context = await loadAppContext(FIXTURE);
   const handlers: Tool[] = context.toolDecls.map((decl) => ({
     name: decl.name,
-    description: decl.description,
-    schema: decl.schema,
-    // The YAML says cancel_booking is reconcilable; pretending it is idempotent
-    // would silently authorise a re-charge after a crash.
-    mode: "idempotent",
+    mode: "idempotent", // the file says cancel_booking is reconcilable, and it wins
     run: async () => null,
   }));
+  // Because the file decides, the reconcilable tool still demands a reconcile() —
+  // the handler cannot downgrade a money-moving tool to "just re-run it".
   await assert.rejects(
     createHarness({ context: FIXTURE, provider: mockProvider(), tools: handlers }),
-    /declares mode 'reconcilable' but the handler says 'idempotent'/,
+    /declares mode 'reconcilable' but has no reconcile/,
   );
 });

@@ -1381,8 +1381,17 @@ function normalizeContext(ctx: AppContext, tools: HarnessOptions["tools"]): AppC
   const list = tools ?? [];
   if (list.length === 0) return ctx;
 
+  // A programmatic context derives its declarations from the handlers, so here — and
+  // only here — a handler must carry the description and schema the model will see.
+  const missing = list.filter((t) => t.description === undefined || t.schema === undefined);
+  if (missing.length > 0) {
+    throw new HarnessError(
+      "config_invalid",
+      `handler(s) ${missing.map((t) => t.name).join(", ")} have no \`description\`/\`schema\` and no tools/<name>.yaml declaration. A tool the model can call needs a schema from somewhere.`,
+    );
+  }
   const decls: ToolSchema[] = list
-    .map((tool) => ({ name: tool.name, description: tool.description, schema: tool.schema }))
+    .map((tool) => ({ name: tool.name, description: tool.description as string, schema: tool.schema as Record<string, unknown> }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
   return {
