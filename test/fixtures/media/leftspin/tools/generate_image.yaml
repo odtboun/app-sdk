@@ -1,0 +1,28 @@
+description: Generate an image from a text prompt. Returns an attachment you can show or feed back in.
+mode: reconcilable
+schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+      minLength: 1
+      description: what to draw, in words
+    width:
+      type: integer
+      minimum: 16
+      maximum: 2048
+      description: pixels, provider default if omitted
+    height:
+      type: integer
+      minimum: 16
+      maximum: 2048
+      description: pixels, provider default if omitted
+    negative_prompt:
+      type: string
+      description: what to avoid
+    seed:
+      type: integer
+      minimum: 0
+      description: repeat a previous image exactly
+  required: [prompt]
+  additionalProperties: false

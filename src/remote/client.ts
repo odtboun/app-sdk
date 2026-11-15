@@ -1,6 +1,6 @@
 import { HarnessError } from "../errors.ts";
 import { readSse } from "../providers/sse.ts";
-import type { Event, RunInput, RunMetrics, RunResult, RunStatus, Shape } from "../types.ts";
+import type { Event, MediaResult, RunInput, RunMetrics, RunResult, RunStatus, Shape } from "../types.ts";
 
 /**
  * The remote adapter: the same `Harness` interface, pointed at the runtime.
@@ -120,6 +120,7 @@ export class RemoteHarness {
 
     let steps = 0;
     let text = "";
+    const artifacts: MediaResult[] = [];
 
     const streamUrl =
       created.streamUrl !== undefined && created.streamUrl !== ""
@@ -150,6 +151,7 @@ export class RemoteHarness {
       if (mapped === null) continue;
       if (mapped.t === "text.delta") text += mapped.text;
       if (mapped.t === "step.start") steps = Math.max(steps, mapped.step + 1);
+      if (mapped.t === "media.generated") artifacts.push(artifactFrom(mapped.data));
       emit(mapped);
     }
 
@@ -170,6 +172,7 @@ export class RemoteHarness {
       metrics,
       events,
       steps: [],
+      artifacts,
     };
   }
 
@@ -227,6 +230,12 @@ export class RemoteHarness {
       workflow: this.options.workflow,
       input: typeof input.input === "string" ? { text: input.input } : input.input,
     };
+    // Attachments travel as ids: bytes never cross this boundary inside a
+    // request body (docs/MEDIA.md §2). This requires a runtime that knows how to
+    // resolve them — upload first via POST /v1/attachments, then pass the ids.
+    if (input.attachments !== undefined && input.attachments.length > 0) {
+      body["attachments"] = input.attachments.map((attachment) => attachment.id);
+    }
     // Stable per (user, request) so a client retry after a dropped connection
     // resumes the runtime's run instead of creating a second one.
     if (input.runId !== undefined) body["idempotency_key"] = input.runId;
@@ -290,10 +299,37 @@ function defaultMap(kind: string, data: Record<string, unknown>): Event | null {
     const text = typeof data["text"] === "string" ? data["text"] : typeof data["delta"] === "string" ? data["delta"] : "";
     return text === "" ? null : { t: "text.delta", text };
   }
+  if (kind === "media.generated") {
+    const data2 = data["data"] !== undefined && typeof data["data"] === "object" ? (data["data"] as Record<string, unknown>) : data;
+    const provenance = artifactFrom(data2);
+    return { t: "media.generated", data: provenance };
+  }
   if (kind === "tool.call" || kind === "tool.result") {
     return null; // the runtime journals tool activity; it is not part of this surface
   }
   return null;
+}
+
+/** A runtime event carries the attachment metadata and provenance; that is all. */
+function artifactFrom(data: Record<string, unknown>): {
+  id: string;
+  modality: "image" | "audio" | "video";
+  mime: string;
+  provider: string;
+  model: string;
+  costMicroUsd: number;
+} {
+  const str = (key: string, fallback: string): string => (typeof data[key] === "string" ? (data[key] as string) : fallback);
+  const modality = str("modality", "image");
+  const cost = data["costMicroUsd"] ?? data["cost_micro_usd"];
+  return {
+    id: str("id", ""),
+    modality: modality === "audio" || modality === "video" ? modality : "image",
+    mime: str("mime", "application/octet-stream"),
+    provider: str("provider", "runtime"),
+    model: str("model", ""),
+    costMicroUsd: typeof cost === "number" ? cost : 0,
+  };
 }
 
 function mapStatus(status: string): RunStatus {
@@ -320,6 +356,10 @@ function metricsFrom(
 ): RunMetrics {
   const usage = record.usage ?? {};
   const num = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
+  // The runtime reports one total. When it also splits media out, the llm part is
+  // the remainder; when it does not, the total is all tokens.
+  const costUsd = num("cost_usd");
+  const mediaCostUsd = num("media_cost_usd") + num("mediaCostUsd");
   return {
     ttftMs: usage["ttft_ms"] === undefined ? null : num("ttft_ms"),
     steps,
@@ -327,7 +367,9 @@ function metricsFrom(
     tokensOut: num("tokens_out") + num("output_tokens"),
     cacheReadTokens: num("cache_read_tokens"),
     cacheWriteTokens: num("cache_write_tokens"),
-    costUsd: num("cost_usd"),
+    llmCostUsd: Math.max(0, costUsd - mediaCostUsd),
+    mediaCostUsd,
+    costUsd,
     appPrefixHash: "",
     userBlockHash: null,
     prefixTokensEst: 0,

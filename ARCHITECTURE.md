@@ -187,3 +187,51 @@ changed:
     `Store`, and pretending it was would have been a broken abstraction. What matters for §M4 —
     "the same app runs locally and against the runtime with a single config change" — is the `Harness`
     interface, and that is honoured.
+
+## 11. Media: why it lives in the tail, and why it is a tool
+
+`docs/MEDIA.md` is the normative contract; this section is the reasoning behind where the code sits.
+
+**The prefix is a cache key, so media cannot be in it.** One thumbnail in the system prompt makes the
+prefix unique per request, and the entire cost argument in §6 evaporates. So an attachment is split in
+two: a `# Attachment:` block in the tail (the part that is allowed to vary), and the bytes in a
+provider-native field. `buildCachePlan` appends the block and never sees a byte —
+`test/media.test.ts` asserts `appPrefixHash` is identical with and without attachments, in the packager
+and through the CLI.
+
+**Content parts are additive, not a replacement.** `ChatMessage.content` widened from `string` to
+`string | ContentPart[]`, and every adapter emits a plain string when there are no attachments. Making
+parts the only representation would have changed the bytes of every existing request — a cache miss for
+every app that upgraded, which is the one regression this package must not have.
+
+**Failing closed is a code path, not an error string.** Each provider declares `Provider.media`, and both
+adapters run the capability check while building the body, i.e. before `openStream`. An unsupported
+modality is `media_unsupported` with the modality and the provider in the message. Audio on Anthropic and
+video on both are the cases that exist today; `test/media.test.ts` asserts the request count is `0` for
+each.
+
+**Video is a hook because the alternative is a lie.** Nothing in this package can decode a clip, and
+bundling ffmpeg would break the zero-dependency rule and the "no native code" promise. So
+`frameExtractor(attachment) => Attachment[]` converts a clip into image attachments — once per run, not
+once per step — and the clip keeps its tail block so the model knows it exists. Without the hook the run
+fails before it starts, which is the honest outcome.
+
+**Generation is a tool because it is a side effect.** It costs money, it cannot be undone, and a resumed
+run must not do it twice. So the four media tools are declared in `tools/*.yaml` like any other (the
+harness registers handlers only for names the context declares), run with mode `reconcilable`, and write
+their artifact to the caller's `BlobStore` *before* returning. Reconcile reads that record by
+`sha256(idempotency key)`, so a process that dies between the provider call and the step record replays
+the artifact id instead of paying again — `test/fixtures/media-runner.ts` kills a child inside the
+artifact write and the resumed run asserts the provider was called exactly once.
+
+**Two cost numbers, one ceiling.** Media is priced per image, second, minute and 1,000 characters
+(`docs/MEDIA.md` §8), which is not a token price and cannot ride on `Pricing`. `RunMetrics` therefore
+carries `llmCostUsd`, `mediaCostUsd` and a total `costUsd`, and the loop's budget check compares the sum
+against `maxCostUsd`: a run that generates one image under a $0.003 ceiling stops with
+`budget_exceeded`, which is what `test/media-tools.test.ts` asserts.
+
+**What is deliberately *not* here.** No transcoding, no frame extraction, no image resizing, no CDN, no
+duplex audio, no video with an audio track. `docs/MEDIA.md` §11 lists them as "not in v1" and this
+package does not quietly grow them: the mock's video output is a two-frame GIF (a real animation, not a
+codec), and the Fal adapter is written against Fal's documented queue contract but never exercised in
+CI.

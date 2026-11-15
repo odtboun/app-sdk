@@ -3,23 +3,33 @@ import { randomUUID } from "node:crypto";
 import { loadAppContext } from "../context/appcontext.ts";
 import { buildCachePlan } from "../context/packager.ts";
 import { HarnessError, isHarnessError } from "../errors.ts";
+import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
+import { mediaProvenance, mediaToolHandlers } from "../media/tools.ts";
 import { memoryStore } from "../store/memory.ts";
 import type {
   AppContext,
+  Attachment,
+  BlobStore,
   CachePlan,
   ChatMessage,
   ChatRequest,
+  ContentPart,
   Event,
+  FrameExtractor,
   Harness,
   HarnessLimits,
   HarnessOptions,
   JournalOptions,
+  MediaLimits,
+  MediaProvider,
+  MediaResult,
   RunInput,
   RunMetrics,
   RunResult,
   RunStatus,
   StepRecord,
   Store,
+  Tool,
   ToolResultRecord,
   ToolSchema,
 } from "../types.ts";
@@ -91,9 +101,41 @@ export class AppHarness implements Harness {
   private readonly appId: string;
   private readonly model: { default: string; scout?: string };
   private readonly runtime: ToolRuntime;
+  /** Media input/output. All optional: a text-only app pays nothing for them. */
+  readonly media: MediaProvider | undefined;
+  private readonly blobs: BlobStore | undefined;
+  private readonly frameExtractor: FrameExtractor | undefined;
+  private readonly mediaLimits: MediaLimits;
 
   constructor(context: AppContext, options: HarnessOptions) {
-    this.context = normalizeContext(context, options.tools ?? []);
+    this.media = options.media;
+    this.blobs = options.blobs;
+    this.frameExtractor = options.frameExtractor;
+    this.mediaLimits = { ...DEFAULT_MEDIA_LIMITS, ...options.mediaLimits };
+
+    // Media tools are handlers only; their declarations are `tools/*.yaml` like
+    // every other tool. So we register the four for the names the context
+    // actually declares — and in a programmatic context with no declarations at
+    // all (the zero-config path, where declarations are derived from handlers) we
+    // add all four. A handler without a declaration must never exist: a callable
+    // tool the model cannot see is a bug with a bill.
+    const declared = new Set(context.toolDecls.map((d) => d.name));
+    const declaresAll = context.source !== "directory" && declared.size === 0;
+    const mediaTools: Tool[] =
+      options.media === undefined
+        ? []
+        : mediaToolHandlers({
+            provider: options.media,
+            ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
+          }).filter((tool) => declaresAll || declared.has(tool.name));
+
+    const given = options.tools ?? [];
+    const allTools: Tool[] = [
+      ...given,
+      ...mediaTools.filter((tool) => !given.some((other) => other.name === tool.name)),
+    ];
+
+    this.context = normalizeContext(context, allTools);
     this.provider = options.provider;
     this.store = options.store ?? memoryStore();
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -114,7 +156,7 @@ export class AppHarness implements Harness {
     // Building a plan with an empty tail validates the prefix and resolves the
     // tool layout, so a broken app context fails at construction, not at 2am.
     const probe = buildCachePlan(this.context, { input: "" }, { maxUserBlockChars: this.limits.maxUserBlockChars });
-    this.runtime = buildToolRuntime(this.context, options.tools ?? [], probe);
+    this.runtime = buildToolRuntime(this.context, allTools, probe);
   }
 
   /** Release the journal handle, if the store has one. */
@@ -127,6 +169,13 @@ export class AppHarness implements Harness {
     const limits = effectiveLimits(this.limits, input.budget);
     const plan = buildCachePlan(this.context, input, { maxUserBlockChars: limits.maxUserBlockChars });
     const runId = input.runId ?? randomUUID();
+    // The boundary check (docs/MEDIA.md §7). A bad mime, too many attachments or
+    // an oversized one fails here, before the run exists and before any spend.
+    const attachments = input.attachments ?? [];
+    validateAttachments(attachments, this.mediaLimits);
+    // Video is converted to frames once per run, not once per step, so a resumed
+    // run and a multi-step run see the same attachments.
+    const effectiveAttachments = await this.effectiveAttachments(attachments);
     const events: Event[] = [];
     const pending: Event[] = [];
     const emit = (event: Event): void => {
@@ -181,9 +230,13 @@ export class AppHarness implements Harness {
       cacheRead: 0,
       cacheWrite: 0,
       costMicro: 0,
+      /** Media is priced per image/second/minute/kchar, never in tokens. */
+      mediaCostMicro: 0,
       steps: 0,
       ttftMs: null as number | null,
     };
+    /** Every artifact this run produced, in order. Metadata only, never bytes. */
+    const artifacts: MediaResult[] = [];
 
     const metrics = (): RunMetrics => ({
       ttftMs: totals.ttftMs,
@@ -192,7 +245,9 @@ export class AppHarness implements Harness {
       tokensOut: totals.tokensOut,
       cacheReadTokens: totals.cacheRead,
       cacheWriteTokens: totals.cacheWrite,
-      costUsd: microToUsd(totals.costMicro),
+      llmCostUsd: microToUsd(totals.costMicro),
+      mediaCostUsd: microToUsd(totals.mediaCostMicro),
+      costUsd: microToUsd(totals.costMicro + totals.mediaCostMicro),
       appPrefixHash: plan.appPrefix.hash,
       userBlockHash: plan.userBlock?.hash ?? null,
       prefixTokensEst: plan.appPrefix.tokensEst,
@@ -253,6 +308,27 @@ export class AppHarness implements Harness {
           });
         }
       }
+      // Artifacts from an earlier attempt at this same run: they were paid for
+      // then, so they are counted now and never generated again.
+      for (const result of prior.results) {
+        if (!result.ok) continue;
+        const provenance = mediaProvenance(result.tool, result.output);
+        if (provenance === null) continue;
+        totals.mediaCostMicro += provenance.costMicroUsd;
+        if (provenance.artifact !== null) artifacts.push(provenance.artifact);
+        emit({
+          t: "media.generated",
+          data: {
+            id: provenance.id,
+            modality: provenance.modality,
+            mime: provenance.mime,
+            provider: provenance.provider,
+            model: provenance.model,
+            costMicroUsd: provenance.costMicroUsd,
+            tool: provenance.tool,
+          },
+        });
+      }
       step = totals.steps;
       stepRecords.push(...prior.steps);
       if (this.journal.wireBytes === true && prior.wireBytes !== undefined) {
@@ -304,24 +380,29 @@ export class AppHarness implements Harness {
     for (;;) {
       if (signal.aborted) {
         await finish("aborted", "aborted");
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
       if (step >= limits.maxStepsHardCap) {
         await finish("error", "max_steps_hard_cap");
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
       if (step >= limits.maxSteps) {
         await finish("error", "max_steps");
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
-      if (totals.costMicro >= Math.round(limits.maxCostUsd * 1_000_000)) {
+      // Money is money: media generation counts against the same ceiling.
+      if (totals.costMicro + totals.mediaCostMicro >= Math.round(limits.maxCostUsd * 1_000_000)) {
         await finish("error", "budget_exceeded");
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
 
       emit({ t: "step.start", step });
-      const request = this.buildRequest(plan, input, messages, loaded);
-      if (this.journal.wireBytes === true) wire.push({ step, request });
+      const request = await this.buildRequest(plan, input, messages, loaded, effectiveAttachments);
+      if (this.journal.wireBytes === true) {
+        // The blob store is a handle, not content: it never enters the sidecar.
+        const { blobs: _blobs, ...recorded } = request;
+        wire.push({ step, request: recorded });
+      }
       const startedAt = this.now();
       let ttft: number | null = null;
       const streamed = { text: "", calls: new Map<number, { id?: string; name?: string; args: string }>() };
@@ -363,7 +444,7 @@ export class AppHarness implements Harness {
         const failure = abortOrHarnessError(e, signal);
         totals.ttftMs ??= ttft;
         await finish(failure.code === "aborted" ? "aborted" : "error", failure.code);
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
 
       const stepCost = costMicroUsd(usage, this.provider.pricing);
@@ -390,7 +471,7 @@ export class AppHarness implements Harness {
         });
         await flush();
         await finish("ok", undefined, streamed.text === "" ? null : streamed.text);
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
 
       // ---- validate before anything runs --------------------------------
@@ -438,7 +519,7 @@ export class AppHarness implements Harness {
         }
 
         await finish("error", "tool_args_invalid");
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
 
       // ---- journal intent, execute, journal result -----------------------
@@ -494,6 +575,7 @@ export class AppHarness implements Harness {
           idempotencyKey: key,
           signal,
           log: () => undefined,
+          attachments: effectiveAttachments,
         }, limits.toolTimeoutMs);
 
         const record: ToolResultRecord = {
@@ -518,7 +600,7 @@ export class AppHarness implements Harness {
         totals.steps = Math.max(totals.steps, step + 1);
         await flush();
         await finish("error", error.code);
-        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
 
       for (const entry of executed) {
@@ -534,6 +616,25 @@ export class AppHarness implements Harness {
         if (result.ok && item.name === LOAD_TOOL) {
           const schema = result.output as ToolSchema | undefined;
           if (schema !== undefined && typeof schema.name === "string") loaded.add(schema.name);
+        }
+        // One place decides what a media result costs and what it adds to the
+        // run, so a fifth media tool cannot forget to account for itself.
+        const provenance = result.ok && !replayed ? mediaProvenance(item.name, result.output) : null;
+        if (provenance !== null) {
+          totals.mediaCostMicro += provenance.costMicroUsd;
+          if (provenance.artifact !== null) artifacts.push(provenance.artifact);
+          emit({
+            t: "media.generated",
+            data: {
+              id: provenance.id,
+              modality: provenance.modality,
+              mime: provenance.mime,
+              provider: provenance.provider,
+              model: provenance.model,
+              costMicroUsd: provenance.costMicroUsd,
+              tool: provenance.tool,
+            },
+          });
         }
         messages.push({
           role: "tool",
@@ -648,7 +749,61 @@ export class AppHarness implements Harness {
 
   // -------------------------------------------------------------------------
 
-  private buildRequest(plan: CachePlan, input: RunInput, messages: ChatMessage[], loaded: Set<string>): ChatRequest {
+  /**
+   * Video in, honestly (docs/MEDIA.md §5). No text provider in scope accepts a
+   * clip, so it is either converted by the caller's `frameExtractor` into image
+   * attachments, or it fails closed with a message that names the hook. The
+   * video reference stays in the tail either way, and nothing is transcoded here.
+   */
+  private async effectiveAttachments(attachments: Attachment[]): Promise<Attachment[]> {
+    if (attachments.length === 0) return [];
+
+    const out: Attachment[] = [];
+    for (const attachment of attachments) {
+      const acceptedByProvider = this.provider.media?.[attachment.modality] === true;
+      if (attachment.modality !== "video" || acceptedByProvider) {
+        out.push(attachment);
+        continue;
+      }
+      if (this.frameExtractor === undefined) {
+        throw new HarnessError(
+          "media_unsupported",
+          `video input '${attachment.id}' is not supported by ${this.provider.name} and no frameExtractor is configured. Pass \`frameExtractor: (attachment) => Promise<Attachment[]>\` to turn the clip into image attachments — this package bundles no ffmpeg and will not transcode.`,
+          { provider: this.provider.name, modality: "video", id: attachment.id },
+        );
+      }
+      const frames = await this.frameExtractor(attachment);
+      if (frames.length === 0) {
+        throw new HarnessError(
+          "media_invalid",
+          `frameExtractor returned no frames for video '${attachment.id}'; a clip with no frames cannot be sent to ${this.provider.name}`,
+          { id: attachment.id },
+        );
+      }
+      // Frames are a provider-native expansion of the clip, so the per-run count
+      // limit does not apply to them; their mime types and sizes still must be.
+      validateAttachments(frames, { ...this.mediaLimits, maxAttachments: frames.length });
+      for (const frame of frames) {
+        if (frame.modality !== "image") {
+          throw new HarnessError(
+            "media_invalid",
+            `frameExtractor produced a ${frame.modality} attachment ('${frame.id}'); frames must be images`,
+            { id: frame.id, modality: frame.modality },
+          );
+        }
+        out.push(frame);
+      }
+    }
+    return out;
+  }
+
+  private async buildRequest(
+    plan: CachePlan,
+    input: RunInput,
+    messages: ChatMessage[],
+    loaded: Set<string>,
+    attachments: Attachment[],
+  ): Promise<ChatRequest> {
     const tools: ToolSchema[] = [...plan.appPrefix.tools];
     const seen = new Set(tools.map((t) => t.name));
     if (this.runtime.loader !== null) {
@@ -667,11 +822,23 @@ export class AppHarness implements Harness {
       }
     }
 
+    // The tail always describes every attachment, including a clip that was
+    // turned into frames. Only the parts reference what the provider can take.
+    const content: string | ContentPart[] =
+      attachments.length === 0
+        ? plan.tail
+        : [
+            { type: "text", text: plan.tail },
+            ...attachments.map((attachment): ContentPart => ({ type: "attachment", ref: attachment.id })),
+          ];
+
     return {
       model: input.model ?? this.model.default,
       system: plan.segments,
-      messages: [...messages, { role: "user", content: plan.tail }],
+      messages: [...messages, { role: "user", content }],
       ...(tools.length === 0 ? {} : { tools }),
+      ...(attachments.length === 0 ? {} : { attachments }),
+      ...(this.blobs === undefined ? {} : { blobs: this.blobs }),
       ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
       ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
       ...(input.responseFormat === undefined ? {} : { responseFormat: input.responseFormat }),
@@ -877,6 +1044,7 @@ function buildResult(
   metrics: RunMetrics,
   events: Event[],
   steps: StepRecord[],
+  artifacts: MediaResult[],
 ): RunResult {
   return {
     runId,
@@ -886,9 +1054,15 @@ function buildResult(
     metrics,
     events,
     steps,
+    artifacts,
   };
 }
 
+/**
+ * The result of a run the journal already finished. Everything is derived from
+ * the journal, media included: an artifact is a tool result with provenance, and
+ * its cost is the cost that result carried.
+ */
 function toResult(
   record: NonNullable<Awaited<ReturnType<Store["getRun"]>>>,
   status: RunStatus,
@@ -907,6 +1081,16 @@ function toResult(
     { tokensIn: 0, tokensOut: 0, cacheRead: 0, cacheWrite: 0, costMicro: 0, ttft: null as number | null },
   );
 
+  const artifacts: MediaResult[] = [];
+  let mediaCostMicro = 0;
+  for (const result of record.results) {
+    if (!result.ok) continue;
+    const provenance = mediaProvenance(result.tool, result.output);
+    if (provenance === null) continue;
+    mediaCostMicro += provenance.costMicroUsd;
+    if (provenance.artifact !== null) artifacts.push(provenance.artifact);
+  }
+
   return {
     runId: record.init.runId,
     status,
@@ -919,7 +1103,9 @@ function toResult(
       tokensOut: usage.tokensOut,
       cacheReadTokens: usage.cacheRead,
       cacheWriteTokens: usage.cacheWrite,
-      costUsd: microToUsd(usage.costMicro),
+      llmCostUsd: microToUsd(usage.costMicro),
+      mediaCostUsd: microToUsd(mediaCostMicro),
+      costUsd: microToUsd(usage.costMicro + mediaCostMicro),
       appPrefixHash: record.init.appPrefixHash,
       userBlockHash: record.init.userBlockHash,
       prefixTokensEst: record.init.prefixTokensEst,
@@ -927,6 +1113,7 @@ function toResult(
     },
     events: record.events ?? [],
     steps: record.steps,
+    artifacts,
   };
 }
 

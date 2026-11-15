@@ -169,9 +169,10 @@ the key useless exactly when it matters.
 ```ts
 {
   runId, status, output,
-  metrics: { ttftMs, steps, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens, costUsd,
+  metrics: { ttftMs, steps, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens,
+             llmCostUsd, mediaCostUsd, costUsd,      // costUsd = llm + media
              appPrefixHash, userBlockHash, prefixTokensEst, shape },
-  events, steps,
+  events, steps, artifacts,   // artifacts: generated media, with provenance and cost
 }
 ```
 
@@ -185,6 +186,121 @@ Every run also ends with a terminal event, always exactly one:
 ```
 
 A run that dies without one leaves a client waiting forever, so that invariant has its own test.
+
+## Media: images, audio and video
+
+The normative contract is [`docs/MEDIA.md`](docs/MEDIA.md) — one document, implemented on both sides of
+the harness boundary. Everything below follows from a single rule:
+
+**Bytes never enter the prefix.** The app prefix is byte-stable across every user and every request; a
+photo, a clip or a recording is unique per request. Put one in the system prompt and the prefix cache
+never hits again, and the cost argument dies with it. So an attachment is handled in exactly two places:
+
+| where | what goes there |
+|---|---|
+| the tail (uncached, per request) | one `# Attachment: <name>` block: the name, then the metadata as canonical JSON |
+| a provider-native field | the bytes — `image_url`, `input_audio`, an Anthropic `image` block |
+
+An attachment cannot change `appPrefixHash`. That is a test (`test/media.test.ts`), not a convention.
+
+### Attach a file
+
+```bash
+leftspin init
+leftspin run "what is on this receipt" --image ./receipt.png   # --image/--audio/--video, repeatable
+leftspin describe --image ./receipt.png                        # what that run will send
+```
+
+```
+media     mock (text): image audio video in
+          mock: image video transcribe speech
+attached  1 (receipt.png image/png)
+```
+
+The file is read, its mime is sniffed from the magic bytes (the extension is only a hint), its bytes are
+hashed into an id — and the model receives the id and the metadata, in one block after the request:
+
+```
+# Request
+
+what is on this receipt
+
+# Attachment: receipt.png
+
+{"bytes":3700,"height":32,"id":"att_01cb3ec…","mime":"image/png","modality":"image","width":48}
+```
+
+A text-only provider still gets that block, which is the point: it can reason about the attachment's
+existence and shape even when it cannot see the pixels — and a resumed or replayed run shows the same
+thing.
+
+### Generate, transcribe, speak
+
+Binary *out* is a side effect: it costs money and cannot be undone. So it runs inside a journaled step
+under a `reconcilable` mode, and a resumed run replays the artifact id instead of paying twice — the
+same crash discipline the booking example uses for a seat. The declarations live in your context like
+any other tool (`tools/generate_image.yaml`); the handlers come from the media provider:
+
+```ts
+import { createHarness, mockProvider, mockMediaProvider } from "@leftspin/harness";
+
+const harness = await createHarness({
+  context: "./leftspin",          // declares tools/generate_image.yaml
+  provider: mockProvider(),
+  media: mockMediaProvider(),     // or falMediaProvider({ apiKey, imageModel: "…" })
+});
+
+const result = await harness.run({ input: "generate an image of a cat" });
+result.artifacts;               // [{ id: "att_…", modality: "image", mime: "image/png",
+                                //    provider: "mock", model: "mock-png-v1", costMicroUsd: 3000 }]
+result.metrics.mediaCostUsd;    // 0.003
+```
+
+```
+$ leftspin run "generate an image of a cat" --media mock
+[tool] generate_image {"prompt":"generate an image of a cat"}
+[result] ok
+[artifact] att_95819dcfe165 image (image/png) · mock/mock-png-v1 · $0.003000 · generate_image
+Based on the tool result: {"id":"att_95819dcfe165","modality":"image","mime":"image/png", …
+
+run 3a518133 → ok
+  ttft 0ms · 2 step(s) · in 313 tok (186 cached, 59% hit) · out 66
+  cost $0.003073 (llm $0.000073 + media $0.003000) · prefix 04b3f61d85aa
+```
+
+That prefix is the same twelve characters as the run that only attached an image, because media never
+touches it.
+
+Media is priced per unit, not in tokens (`docs/MEDIA.md` §8): image 3,000 µ$ each, video 40,000 µ$ per
+second, transcription 6,000 µ$ per minute, speech 15,000 µ$ per 1,000 characters. `costUsd` is the
+total; `llmCostUsd` and `mediaCostUsd` say where it came from, and the budget ceiling covers both.
+
+### What each provider takes
+
+| provider | image in | audio in | video in |
+|---|---|---|---|
+| `openai` | native — `image_url` | native — `input_audio` (wav, mp3) | fails closed |
+| `anthropic` | native — `image` (base64 or url) | fails closed | fails closed |
+| `mock` | sees name + metadata | sees name + metadata | sees name + metadata |
+
+"Fails closed" is `HarnessError("media_unsupported")`, raised **before** the request and naming the
+modality and the provider — never a silent downgrade to a text-only prompt. Video additionally needs a
+hook, because no text provider in scope accepts a clip and nothing here bundles ffmpeg:
+
+```ts
+const harness = await createHarness({
+  context: "./leftspin",
+  provider: anthropicProvider({ apiKey }),
+  frameExtractor: async (clip) => myFramesFrom(clip),  // your pipeline, returns image attachments
+});
+```
+
+With no hook, a video attachment is `media_unsupported` with a message that names the option. With one,
+the frames are sent as images and the clip itself stays in the tail.
+
+The mock provider needs no key and no network, and its output is a **real file**: a decodable PNG, a
+valid RIFF/WAVE, a playable two-frame GIF89a. `test/media.test.ts` decodes all three with code written
+against the formats, so "the mock generates images" is a claim with bytes behind it.
 
 ## Benchmarks
 
@@ -232,6 +348,12 @@ Wire contract: `POST /v1/session` → `POST /v1/runs` → SSE `GET /v1/runs/:id/
 status read from `GET /v1/runs/:id` (the resource is authoritative; inferring "did it finish" from
 event names breaks the first time the server adds one).
 
+Media crosses this boundary as **ids, never bytes**: `run({ attachments })` sends
+`attachments: ["att_…", …]` in the create body, so the runtime needs a blob store and an upload endpoint
+(`POST /v1/attachments`, `docs/MEDIA.md` §2). A `media.generated` event on the stream is mapped into
+`result.artifacts`. Neither path is verified against a live runtime — the adapter is tested against the
+documented contract, and `mapEvent` is the hook for a runtime that says something new.
+
 ### Shipping the context to a runtime
 
 `leftspin/` is the source of truth on your side, so the runtime takes a normalised snapshot of it rather
@@ -267,6 +389,14 @@ Not a limitation to discover later — the list is the design.
 - **Compact a 200k-token context.** Not the workload: a mobile request is a bounded prefix plus one
   user turn, and the lever is caching, not compaction.
 - **Push to a device.** Delivered by the app or the runtime, never by a library in the request path.
+- **Transcode or extract frames.** No ffmpeg, no image library. Video in is a hook you supply
+  (`frameExtractor`) or a typed error; the mock's "video" output is a two-frame GIF, which is an
+  animation, not a codec.
+- **Verify Fal in CI.** The queue adapter is written against Fal's documented `submit → poll → fetch`
+  contract and is never exercised by the suite. `bench --live`-style verification of a media provider is
+  a manual step, and this README does not claim one.
+- **Keep media durable.** The harness writes attachment bytes only where you point it (`blobs`); the
+  journal stores ids and metadata. Cross-machine media storage is the runtime's blob store.
 
 ## Requirements and defaults
 
@@ -277,7 +407,8 @@ Not a limitation to discover later — the list is the design.
 - **Zero runtime dependencies.** `dependencies` is `{}` — providers are `fetch`, the journal is
   `node:sqlite`.
 - Limits: `maxSteps` 6, `maxCostUsd` 0.25, tool timeout 10s, 4 parallel tool calls per step, a 4k-char
-  user block. All override per harness or per run.
+  user block; media: 8 attachments per run, 20 MB each, 64 MB total, and a mime allowlist per modality.
+  All override per harness or per run.
 - JSON Schema is a documented subset that **fails closed**: a keyword the validator cannot enforce is a
   config error at startup, never a silently ignored field.
 
@@ -295,12 +426,14 @@ leftspin push                 # upload the context to a runtime as a new version
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
-`--shape`, `--max-steps`, `--max-cost`, `--iterations`, `--live`, `--json`, `-q`; `push` adds `--api`,
-`--app`, `--secret-key`, `--dry-run`. `leftspin help` for the full text.
+`--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
+`--live`, `--json`, `-q`; `push` adds `--api`, `--app`, `--secret-key`, `--dry-run`. `leftspin help` for
+the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
-`LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`. A `.env` in the working directory is read if
-present.
+`LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`, `LEFTSPIN_MEDIA` (`mock | fal | none`), and for
+`--media fal`: `FAL_KEY`, `FAL_IMAGE_MODEL`, `FAL_VIDEO_MODEL`, `FAL_TTS_MODEL`, `FAL_STT_MODEL`. A `.env`
+in the working directory is read if present.
 
 ## From source
 

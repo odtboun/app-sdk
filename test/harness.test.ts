@@ -6,7 +6,7 @@ import { createHarness } from "../src/loop/harness.ts";
 import { defineAppContext, loadAppContext } from "../src/context/appcontext.ts";
 import { mockProvider, scriptedProvider, type MockTurn } from "../src/providers/mock.ts";
 import { memoryStore } from "../src/store/memory.ts";
-import type { ChatRequest, Event, Harness, Provider, Tool } from "../src/types.ts";
+import type { ChatRequest, ContentPart, Event, Harness, Provider, Tool } from "../src/types.ts";
 import { idempotencyKey } from "../src/loop/tools.ts";
 import { canonicalJson, sha256Hex } from "../src/util/canonical.ts";
 
@@ -45,6 +45,12 @@ function lastEvent(events: Event[]): Event | undefined {
 }
 
 const noop = async (): Promise<unknown> => ({ ok: true });
+
+/** The text of a message, whichever shape its content has. */
+function textOf(message: { content: string | ContentPart[] }): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content.map((part) => (part.type === "text" ? part.text : `[attachment ${part.ref}]`)).join("");
+}
 
 function tool(overrides: Partial<Tool> & Pick<Tool, "name">): Tool {
   return {
@@ -148,7 +154,7 @@ test("a tool round: call, result, then the answer", async () => {
   assert.ok(second !== undefined);
   const toolMessage = second.messages.find((m) => m.role === "tool");
   assert.ok(toolMessage !== undefined);
-  assert.match(toolMessage.content, /result for lisbon/);
+  assert.match(textOf(toolMessage), /result for lisbon/);
 
   assert.equal(result.steps.length, 2);
   assert.ok(result.metrics.steps === 2);
@@ -229,10 +235,10 @@ test("invalid arguments get exactly one repair attempt, and the error is specifi
   assert.equal(result.reason, "tool_args_invalid");
   assert.equal(requests.length, 2, "one attempt plus one repair");
 
-  const repair = requests[1]?.messages.find((m) => m.role === "user" && /rejected before it ran/.test(m.content));
+  const repair = requests[1]?.messages.find((m) => m.role === "user" && /rejected before it ran/.test(textOf(m)));
   assert.ok(repair !== undefined, "the repair turn must reach the provider");
-  assert.match(repair.content, /query/);
-  assert.match(repair.content, /expected string, got integer/);
+  assert.match(textOf(repair), /query/);
+  assert.match(textOf(repair), /expected string, got integer/);
 
   // Nothing ran: no intent, no result — the invalid call is reported, never executed.
   const attempted = result.events.filter((e) => e.t === "tool.call");
@@ -265,8 +271,8 @@ test("an unknown tool is a repair, not a crash", async () => {
   );
   const result = await harness.run({ input: "hi" });
   assert.equal(result.status, "ok");
-  const repair = requests[1]?.messages.find((m) => m.role === "user" && /unknown tool/.test(m.content));
-  assert.match(repair?.content ?? "", /unknown tool 'teleport'/);
+  const repair = requests[1]?.messages.find((m) => m.role === "user" && /unknown tool/.test(textOf(m)));
+  assert.match(repair === undefined ? "" : textOf(repair), /unknown tool 'teleport'/);
 });
 
 test("a failing tool is reported to the model and does not end the run", async () => {
@@ -660,7 +666,9 @@ test("journal.wireBytes records the exact prompt, and it reproduces the reported
   );
   assert.equal(sha256Hex(userBlock.text), result.metrics.userBlockHash);
   assert.equal(userBlock.breakpoint, true);
-  assert.match(recorded.messages.at(-1)?.content ?? "", /# Request\n\nhello/);
+  const lastMessage = recorded.messages.at(-1);
+  assert.ok(lastMessage !== undefined);
+  assert.match(textOf(lastMessage), /# Request\n\nhello/);
 });
 
 test("wireBytes is off by default, because it holds user content", async () => {

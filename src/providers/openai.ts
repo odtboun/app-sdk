@@ -1,5 +1,21 @@
 import { HarnessError } from "../errors.ts";
-import type { ChatEvent, ChatMessage, ChatRequest, Pricing, Provider } from "../types.ts";
+import {
+  assertMediaInput,
+  base64Of,
+  dataUrlFor,
+  findAttachment,
+  openAiAudioFormat,
+  requireAttachmentBytes,
+} from "../media/attachments.ts";
+import type {
+  ChatEvent,
+  ChatMessage,
+  ChatRequest,
+  ContentPart,
+  MediaInputCapabilities,
+  Pricing,
+  Provider,
+} from "../types.ts";
 import { openStream, parseJsonFrame } from "./http.ts";
 import { readSse } from "./sse.ts";
 
@@ -40,6 +56,9 @@ export const OPENAI_PRICING: Record<string, Pricing> = {
 
 const FALLBACK_PRICING: Pricing = { inputPerMTok: 0.15, cachedInputPerMTok: 0.075, outputPerMTok: 0.6 };
 
+/** docs/MEDIA.md §5, the `openai` row: image and audio native, video fails closed. */
+export const OPENAI_MEDIA: MediaInputCapabilities = { image: true, audio: true, video: false };
+
 interface OpenAIDelta {
   choices?: Array<{
     delta?: {
@@ -63,18 +82,23 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
   const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const defaultModel = options.model ?? "gpt-4o-mini";
   const pricing = options.pricing ?? OPENAI_PRICING[defaultModel] ?? FALLBACK_PRICING;
+  const name = options.headers?.["x-provider-name"] ?? "openai";
 
   return {
-    name: options.headers?.["x-provider-name"] ?? "openai",
+    name,
     defaultModel,
     pricing,
+    media: OPENAI_MEDIA,
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
+      // Built before the fetch on purpose: an unsupported modality or a missing
+      // blob is a typed error here, not a 400 from the provider after the spend.
+      const messages = await toOpenAIMessages(req, name);
       const body = {
         model: req.model === "" ? defaultModel : req.model,
         stream: true,
         stream_options: { include_usage: true },
-        messages: toOpenAIMessages(req),
+        messages,
         ...(req.tools !== undefined && req.tools.length > 0
           ? {
               tools: req.tools.map((t) => ({
@@ -90,7 +114,7 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
       };
 
       const response = await openStream({
-        provider: "openai",
+        provider: name,
         url: `${baseUrl}/chat/completions`,
         headers: { authorization: `Bearer ${options.apiKey}`, ...options.headers },
         body,
@@ -103,11 +127,11 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
 
       for await (const frame of readSse(response, signal)) {
         if (frame.data === "[DONE]") break;
-        const parsed = parseJsonFrame<OpenAIDelta & { error?: { message?: string } }>(frame.data, "openai");
+        const parsed = parseJsonFrame<OpenAIDelta & { error?: { message?: string } }>(frame.data, name);
         // OpenAI can report an error as a stream frame rather than a status code.
         if (parsed.error !== undefined) {
-          throw new HarnessError("provider_error", `openai: ${parsed.error.message ?? "stream error"}`, {
-            provider: "openai",
+          throw new HarnessError("provider_error", `${name}: ${parsed.error.message ?? "stream error"}`, {
+            provider: name,
           });
         }
 
@@ -157,7 +181,7 @@ function mapFinish(reason: string): "stop" | "tool_calls" | "length" | "error" {
   return "error";
 }
 
-function toOpenAIMessages(req: ChatRequest): unknown[] {
+async function toOpenAIMessages(req: ChatRequest, providerName: string): Promise<unknown[]> {
   const out: unknown[] = [];
   if (req.system.length > 0) {
     // Concatenation is the OpenAI shape: one system message, prefix first. The
@@ -166,23 +190,28 @@ function toOpenAIMessages(req: ChatRequest): unknown[] {
     out.push({ role: "system", content: req.system.map((s) => s.text).join("\n\n") });
   }
   for (const message of req.messages) {
-    out.push(toOpenAIMessage(message));
+    out.push(await toOpenAIMessage(message, req, providerName));
   }
   return out;
 }
 
-function toOpenAIMessage(message: ChatMessage): unknown {
+async function toOpenAIMessage(message: ChatMessage, req: ChatRequest, providerName: string): Promise<unknown> {
+  // A string stays a string: the text-only request serialises exactly as it did
+  // before media existed, down to the bytes on the wire.
+  const content =
+    typeof message.content === "string" ? message.content : await toOpenAIParts(message.content, req, providerName);
+
   if (message.role === "tool") {
     return {
       role: "tool",
       tool_call_id: message.toolCallId ?? "",
-      content: message.content,
+      content,
     };
   }
   if (message.role === "assistant" && message.toolCalls !== undefined && message.toolCalls.length > 0) {
     return {
       role: "assistant",
-      content: message.content === "" ? null : message.content,
+      content: content === "" ? null : content,
       tool_calls: message.toolCalls.map((call) => ({
         id: call.id,
         type: "function",
@@ -190,7 +219,38 @@ function toOpenAIMessage(message: ChatMessage): unknown {
       })),
     };
   }
-  return { role: message.role, content: message.content };
+  return { role: message.role, content };
+}
+
+/**
+ * `{type:'image_url', image_url:{url}}` and
+ * `{type:'input_audio', input_audio:{data, format}}` — the two native shapes in
+ * docs/MEDIA.md §5. Anything this provider does not take throws here, before the
+ * request leaves the process.
+ */
+async function toOpenAIParts(parts: ContentPart[], req: ChatRequest, providerName: string): Promise<unknown[]> {
+  const out: unknown[] = [];
+  for (const part of parts) {
+    if (part.type === "text") {
+      out.push({ type: "text", text: part.text });
+      continue;
+    }
+    const attachment = findAttachment(req, part.ref);
+    assertMediaInput(providerName, OPENAI_MEDIA, attachment);
+
+    if (attachment.modality === "image") {
+      // A URL is cheaper than base64 and OpenAI accepts both; bytes win only
+      // when there is no link to send.
+      const url = attachment.url ?? dataUrlFor(attachment.mime, await requireAttachmentBytes(req, attachment));
+      out.push({ type: "image_url", image_url: { url } });
+      continue;
+    }
+    // Audio: OpenAI wants the base64 payload and a bare format name.
+    const format = openAiAudioFormat(attachment.mime);
+    const bytes = await requireAttachmentBytes(req, attachment);
+    out.push({ type: "input_audio", input_audio: { data: base64Of(bytes), format } });
+  }
+  return out;
 }
 
 export function assertOpenAIKey(key: string | undefined): string {

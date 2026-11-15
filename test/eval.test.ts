@@ -27,6 +27,8 @@ function fakeResult(overrides: Partial<RunResult> & { events?: Event[] } = {}): 
       tokensOut: 10,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      llmCostUsd: 0.0001,
+      mediaCostUsd: 0,
       costUsd: 0.0001,
       appPrefixHash: "h",
       userBlockHash: null,
@@ -35,6 +37,7 @@ function fakeResult(overrides: Partial<RunResult> & { events?: Event[] } = {}): 
     },
     events: [],
     steps: [],
+    artifacts: [],
     ...overrides,
   };
 }

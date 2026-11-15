@@ -1,0 +1,26 @@
+description: Generate a short silent clip from a text prompt. Returns an attachment.
+mode: reconcilable
+schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+      minLength: 1
+      description: what happens in the clip
+    duration_sec:
+      type: number
+      minimum: 1
+      maximum: 10
+      description: seconds of footage
+    aspect:
+      type: string
+      description: frame shape
+      enum:
+        - "16:9"
+        - "9:16"
+        - "1:1"
+    reference_id:
+      type: string
+      description: id of an image attachment in this run to animate
+  required: [prompt]
+  additionalProperties: false

@@ -1,4 +1,4 @@
-import type { ChatEvent, ChatMessage, ChatRequest, Pricing, Provider } from "../types.ts";
+import type { ChatEvent, ChatMessage, ChatRequest, Pricing, Provider, ToolSchema } from "../types.ts";
 import { estimateTokens } from "../util/canonical.ts";
 
 /**
@@ -37,6 +37,9 @@ export interface MockOptions {
   cache?: boolean;
 }
 
+/** docs/MEDIA.md §5, the `mock` row: every modality is described, none is sent. */
+export const MOCK_MEDIA = { image: true, audio: true, video: true } as const;
+
 const DEFAULT_PRICING: Pricing = {
   inputPerMTok: 0.15,
   cachedInputPerMTok: 0.075,
@@ -56,6 +59,9 @@ export function mockProvider(options: MockOptions = {}): Provider {
     name: options.name ?? "mock",
     defaultModel: options.name ?? "mock",
     pricing,
+    // docs/MEDIA.md §5, the `mock` row: it "sees name + metadata" for every
+    // modality, because the tail is the only place media is described to it.
+    media: MOCK_MEDIA,
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
       const systemBytes = req.system.map((s) => s.text).join("\n\n");
@@ -75,7 +81,7 @@ export function mockProvider(options: MockOptions = {}): Provider {
         throw new Error(turn.error);
       }
 
-      const totalInChars = systemBytes.length + req.messages.reduce((n, m) => n + m.content.length, 0);
+      const totalInChars = systemBytes.length + req.messages.reduce((n, m) => n + contentLength(m.content), 0);
       const totalIn = estimateTokens("x".repeat(totalInChars));
       const cacheRead = Math.min(cached, totalIn);
       const usage = {
@@ -116,17 +122,20 @@ export function mockProvider(options: MockOptions = {}): Provider {
 
 function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
   const last = [...req.messages].reverse().find((m) => m.role === "user");
-  const content = last?.content ?? "";
+  const content = last === undefined ? "" : textOfContent(last.content);
+  // Only the request section decides *what to do*: the attachment blocks below it
+  // describe media, and "image/png" in a metadata line is not a request to draw.
+  const request = requestSection(content);
 
   // The zero-config demo should show a tool round, not a canned echo: if the app
-  // declared tools and the input reads like a lookup, call the first one once.
+  // declared tools and the input reads like a lookup or a generation, call one once.
   const tools = req.tools ?? [];
-  if (turnIndex === 0 && tools.length > 0 && /\b(find|search|look up|flight|hotel|book|price|refund)\b/i.test(content)) {
-    // Prefer a read-shaped tool: the demo should not book a seat to say hello.
-    const chosen =
-      tools.find((t) => /^(search|find|list|get|read|lookup)/i.test(t.name)) ?? (tools[0] as { name: string; schema: Record<string, unknown> });
-    const args = demoArgs(chosen.schema, content);
-    if (args !== null) return { toolCalls: [{ name: chosen.name, args }] };
+  if (turnIndex === 0 && tools.length > 0 && INTENT.test(request)) {
+    const chosen = pickTool(tools, request);
+    if (chosen !== null) {
+      const args = demoArgs(chosen.schema, request, content);
+      if (args !== null) return { toolCalls: [{ name: chosen.name, args }] };
+    }
   }
 
   if (req.responseFormat?.type === "json_object") {
@@ -136,24 +145,77 @@ function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
   // Answer out of the tool result when there is one: the zero-config demo should
   // look like an assistant that used its tool, not like an echo.
   const toolMessage = [...req.messages].reverse().find((m) => m.role === "tool");
-  if (toolMessage !== undefined && toolMessage.content !== "") {
-    return { text: `Based on the tool result: ${toolMessage.content.slice(0, 300)}` };
+  const toolText = toolMessage === undefined ? "" : textOfContent(toolMessage.content);
+  if (toolText !== "") {
+    return { text: `Based on the tool result: ${toolText.slice(0, 300)}` };
   }
 
   return { text: `mock reply (${String(content.length)} chars of input)` };
 }
 
+/** The request block of a tail, without the attachment metadata beneath it. */
+function requestSection(content: string): string {
+  const after = content.includes("# Request") ? (content.split("# Request").at(-1) ?? content) : content;
+  return (after.split("\n\n# ")[0] ?? "").trim();
+}
+
+/** Inputs that should produce a tool call in the demo, and never a bare echo. */
+const INTENT =
+  /\b(find|search|look up|flight|hotel|book|price|refund|generate|draw|image|picture|transcribe|speak|voice|audio|clip)\b/i;
+
+/**
+ * Prefer a tool whose *name* shares a word with the request (`generate_image` for
+ * "draw me an image"), then a read-shaped one, then whatever is first. Without
+ * this, adding media tools to an app would make the demo book a seat to say hello.
+ */
+function pickTool(tools: ToolSchema[], content: string): ToolSchema | null {
+  const words = new Set(content.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== ""));
+  // Most name-parts matched wins: "generate a video clip" reaches generate_video
+  // and not generate_image, which shares the verb but not the noun.
+  let best: { tool: ToolSchema; score: number } | null = null;
+  for (const tool of tools) {
+    const score = tool.name.split("_").filter((part) => part.length > 3 && words.has(part)).length;
+    if (score > 0 && (best === null || score > best.score)) best = { tool, score };
+  }
+  if (best !== null) return best.tool;
+  const readShaped = tools.find((tool) => /^(search|find|list|get|read|lookup)/i.test(tool.name));
+  if (readShaped !== undefined) return readShaped;
+  return tools[0] ?? null;
+}
+
+/** The text of a message, whichever shape its content arrived in. */
+function textOfContent(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content;
+  return content
+    .filter((part): part is { type: "text"; text: string } => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+}
+
+/** Characters, not pixels: an attachment contributes no text to the estimate. */
+function contentLength(content: ChatMessage["content"]): number {
+  if (typeof content === "string") return content.length;
+  return content.reduce((total, part) => total + (part.type === "text" ? part.text.length : 0), 0);
+}
+
 /** Fill every required string property with the user's own words, so the call validates. */
-function demoArgs(schema: Record<string, unknown>, content: string): Record<string, unknown> | null {
+function demoArgs(schema: Record<string, unknown>, request: string, tail: string): Record<string, unknown> | null {
   const properties = (schema["properties"] ?? {}) as Record<string, Record<string, unknown>>;
   const required = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : Object.keys(properties);
-  const request = content.includes("# Request") ? (content.split("# Request").at(-1) ?? content) : content;
-  const text = request.trim().replace(/^# Request\s*/, "").slice(0, 200);
+  const text = request.slice(0, 200);
 
   const args: Record<string, unknown> = {};
   for (const key of required) {
     const property = properties[key];
     if (property === undefined || property["type"] !== "string") return null;
+    if (key === "attachment_id" || key === "reference_id") {
+      // What a real model does with the tail: read the id out of the metadata
+      // block and pass it back. The mock reads it the same way, no cheating.
+      const id = /"id":"(att_[^"]+)"/.exec(tail)?.[1];
+      if (id === undefined) return null;
+      args[key] = id;
+      continue;
+    }
     args[key] = text;
   }
   return Object.keys(args).length === 0 ? {} : args;

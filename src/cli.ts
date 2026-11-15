@@ -11,7 +11,7 @@
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
 
@@ -21,12 +21,17 @@ import { HarnessError, isHarnessError } from "./errors.ts";
 import { bench, formatBenchReport } from "./eval/bench.ts";
 import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
-import { mockProvider } from "./providers/mock.ts";
-import { anthropicProvider } from "./providers/anthropic.ts";
-import { openAICompatibleProvider } from "./providers/openai.ts";
+import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic } from "./media/attachments.ts";
+import { directoryBlobStore, memoryBlobStore } from "./media/blobs.ts";
+import { falMediaProvider } from "./media/fal.ts";
+import { mockMediaProvider } from "./media/mock.ts";
+import { MOCK_MEDIA, mockProvider } from "./providers/mock.ts";
+import { ANTHROPIC_MEDIA, anthropicProvider } from "./providers/anthropic.ts";
+import { OPENAI_MEDIA, openAICompatibleProvider } from "./providers/openai.ts";
 import { memoryStore } from "./store/memory.ts";
 import { sqliteStore } from "./store/sqlite.ts";
-import type { Event, Provider, RunInput, Shape, Tool } from "./types.ts";
+import type { Attachment, Event, MediaProvider, Modality, Provider, RunInput, Shape, Tool } from "./types.ts";
+import { sha256Hex } from "./util/canonical.ts";
 
 const VERSION = "0.1.0";
 
@@ -56,6 +61,10 @@ Options
   --journal <path>        journal file, or :memory:  (default <dir>/data/journal.db)
   --user <id>             user id for the per-user block
   --playbook <name>       append a playbook to the tail (repeatable)
+  --image <path>          attach an image (repeatable); tail block, never the prefix
+  --audio <path>          attach an audio file (repeatable)
+  --video <path>          attach a clip (repeatable; needs a frameExtractor)
+  --media <name>          media provider: mock | fal | none (default mock)
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
@@ -73,11 +82,15 @@ Environment
   ANTHROPIC_API_KEY / ANTHROPIC_MODEL
   LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
   LEFTSPIN_API / LEFTSPIN_SECRET_KEY  (push)
+  FAL_KEY / FAL_IMAGE_MODEL / FAL_VIDEO_MODEL / FAL_TTS_MODEL / FAL_STT_MODEL  (--media fal)
+  LEFTSPIN_MEDIA  (mock | fal | none)
   A .env file in the working directory is read if present.
 
 Examples
   leftspin init && leftspin run "find me a flight to Lisbon"
   OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
+  leftspin run "what is on this receipt?" --image ./receipt.png
+  leftspin run "generate an image of a cat" --media mock
   leftspin eval && leftspin bench
   leftspin push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
 `;
@@ -101,6 +114,12 @@ const FLAGS_WITH_VALUES = new Set([
   "max-steps",
   "max-cost",
   "iterations",
+  // Media. A flag missing from this set parses as the literal "true" — which
+  // once turned a path into a URL. See the note above.
+  "image",
+  "audio",
+  "video",
+  "media",
   // `push` talks to a runtime, so these three take values. A name missing from this
   // set parses as the literal "true", which produces "Failed to parse URL from
   // true/v1/admin/..." — confusing enough to be worth the comment.
@@ -198,6 +217,9 @@ interface Resolved {
   providerName: string;
   note: string | null;
   model?: string;
+  media: MediaProvider | undefined;
+  mediaName: string;
+  blobs: ReturnType<typeof memoryBlobStore> | ReturnType<typeof directoryBlobStore>;
 }
 
 function env(name: string): string | undefined {
@@ -249,13 +271,44 @@ function makeProvider(args: Args): { provider: Provider; name: string; note: str
   throw new Error(`unknown provider '${chosen}' (expected mock, openai or anthropic)`);
 }
 
+/**
+ * The media provider. `mock` is the default because it needs no key, no network
+ * and produces real files — so `--media` is one flag away from a working demo,
+ * and `none` is available for an app that declares no media tools.
+ */
+function makeMedia(args: Args): { media: MediaProvider | undefined; name: string } {
+  const chosen = flag(args, "media") ?? env("LEFTSPIN_MEDIA") ?? "mock";
+  if (chosen === "none") return { media: undefined, name: "none" };
+  if (chosen === "mock") return { media: mockMediaProvider(), name: "mock" };
+  if (chosen === "fal") {
+    const key = env("FAL_KEY") ?? env("LEFTSPIN_MEDIA_KEY");
+    if (key === undefined) throw new Error("media provider fal needs FAL_KEY (or --media mock)");
+    return { media: falMediaProvider({ apiKey: key }), name: "fal" };
+  }
+  throw new Error(`unknown media provider '${chosen}' (expected mock, fal or none)`);
+}
+
 async function resolveAll(args: Args): Promise<Resolved> {
   const contextDir = resolve(flag(args, "dir") ?? CONTEXT_DIR);
   const journalFlag = flag(args, "journal");
   const journalPath = journalFlag ?? (flag(args, "dir") === undefined ? join(CONTEXT_DIR, "data", "journal.db") : join(contextDir, "data", "journal.db"));
   const { provider, name, note } = makeProvider(args);
   const model = flag(args, "model") ?? env("LEFTSPIN_MODEL");
-  return { contextDir, journalPath, provider, providerName: name, note, ...(model === undefined ? {} : { model }) };
+  const { media, name: mediaName } = makeMedia(args);
+  // Bytes live next to the journal, one file per id, so a resumed run can replay
+  // an artifact instead of paying for it twice.
+  const blobs = journalPath === ":memory:" ? memoryBlobStore() : directoryBlobStore(join(dirname(resolve(journalPath)), "blobs"));
+  return {
+    contextDir,
+    journalPath,
+    provider,
+    providerName: name,
+    note,
+    ...(model === undefined ? {} : { model }),
+    media,
+    mediaName,
+    blobs,
+  };
 }
 
 function openStore(path: string): ReturnType<typeof sqliteStore> | ReturnType<typeof memoryStore> {
@@ -297,6 +350,8 @@ async function buildHarness(resolved: Resolved, args: Args): Promise<AppHarness>
     provider: resolved.provider,
     store,
     tools: userTools,
+    ...(resolved.media === undefined ? {} : { media: resolved.media }),
+    blobs: resolved.blobs,
     ...(resolved.model === undefined ? {} : { model: { default: resolved.model } }),
     ...(maxSteps === undefined && maxCost === undefined
       ? {}
@@ -341,26 +396,111 @@ function toolsFor(names: string[]): Tool[] {
   return demo.filter((tool) => names.includes(tool.name));
 }
 
-function runInput(args: Args, input: string): RunInput {
+const MODALITY_FLAGS: ReadonlyArray<{ name: string; modality: Modality }> = [
+  { name: "image", modality: "image" },
+  { name: "audio", modality: "audio" },
+  { name: "video", modality: "video" },
+];
+
+function modalityOfMime(mime: string): Modality | undefined {
+  for (const modality of ["image", "audio", "video"] as const) {
+    if (MIME_ALLOWLIST[modality].includes(mime)) return modality;
+  }
+  return undefined;
+}
+
+/**
+ * Attachments from `--image/--audio/--video`. The extension is a hint and the
+ * magic bytes are evidence, so a PNG named `.txt` still works and a text file
+ * named `.png` is refused by name.
+ */
+async function attachmentsFromFlags(args: Args): Promise<Attachment[]> {
+  const out: Attachment[] = [];
+  for (const { name, modality } of MODALITY_FLAGS) {
+    for (const path of all(args, name)) {
+      const absolute = resolve(path);
+      let bytes: Uint8Array;
+      try {
+        bytes = await readFile(absolute);
+      } catch (e) {
+        throw new HarnessError("media_invalid", `cannot read --${name} '${path}': ${(e as Error).message}`, {
+          path: absolute,
+        });
+      }
+      const mime = mimeFromMagic(bytes) ?? mimeFromExtension(absolute);
+      if (mime === undefined) {
+        throw new HarnessError(
+          "media_invalid",
+          `cannot tell what '${path}' is: no recognised magic bytes and no known extension. Allowed: ${Object.values(MIME_ALLOWLIST).flat().join(", ")}`,
+          { path: absolute },
+        );
+      }
+      if (!MIME_ALLOWLIST[modality].includes(mime)) {
+        const actual = modalityOfMime(mime);
+        throw new HarnessError(
+          "media_invalid",
+          `--${name} expects a ${modality}, but '${path}' is ${mime}${actual === undefined ? "" : ` (a ${actual})`}. Allowed for ${modality}: ${MIME_ALLOWLIST[modality].join(", ")}`,
+          { path: absolute, mime, modality },
+        );
+      }
+      const size = modality === "image" ? imageSize(bytes) : undefined;
+      out.push({
+        // Content-addressed: the same file twice is the same attachment.
+        id: `att_${sha256Hex(bytes).slice(0, 12)}`,
+        modality,
+        mime,
+        name: basename(absolute),
+        bytes: bytes.length,
+        ...(size === undefined ? {} : { width: size.width, height: size.height }),
+      });
+    }
+  }
+  return out;
+}
+
+async function runInput(args: Args, input: string): Promise<RunInput> {
   const user = flag(args, "user");
   const shape = flag(args, "shape") as Shape | undefined;
   const playbooks = all(args, "playbook");
+  const attachments = await attachmentsFromFlags(args);
   return {
     input,
     ...(user === undefined ? {} : { user: { id: user } }),
     ...(shape === undefined ? {} : { shape }),
     ...(playbooks.length === 0 ? {} : { playbooks }),
+    ...(attachments.length === 0 ? {} : { attachments }),
   };
 }
 
-function metricsLine(result: { runId: string; status: string; reason?: string; metrics: { ttftMs: number | null; steps: number; tokensIn: number; tokensOut: number; cacheReadTokens: number; costUsd: number; appPrefixHash: string } }): string {
+function metricsLine(result: {
+  runId: string;
+  status: string;
+  reason?: string;
+  metrics: {
+    ttftMs: number | null;
+    steps: number;
+    tokensIn: number;
+    tokensOut: number;
+    cacheReadTokens: number;
+    llmCostUsd: number;
+    mediaCostUsd: number;
+    costUsd: number;
+    appPrefixHash: string;
+  };
+}): string {
   const m = result.metrics;
   const totalIn = m.tokensIn + m.cacheReadTokens;
   const hit = totalIn === 0 ? 0 : (m.cacheReadTokens / totalIn) * 100;
+  // Media is split out because it is not a token cost and a reader should never
+  // have to guess which part of the total came from an image.
+  const cost =
+    m.mediaCostUsd === 0
+      ? `cost $${m.costUsd.toFixed(6)}`
+      : `cost $${m.costUsd.toFixed(6)} (llm $${m.llmCostUsd.toFixed(6)} + media $${m.mediaCostUsd.toFixed(6)})`;
   return [
     `run ${result.runId.slice(0, 8)} → ${result.status}${result.reason === undefined ? "" : ` (${result.reason})`}`,
     `  ttft ${m.ttftMs === null ? "-" : `${String(m.ttftMs)}ms`} · ${String(m.steps)} step(s) · in ${String(totalIn)} tok (${String(m.cacheReadTokens)} cached, ${hit.toFixed(0)}% hit) · out ${String(m.tokensOut)}`,
-    `  cost $${m.costUsd.toFixed(6)} · prefix ${m.appPrefixHash.slice(0, 12)}`,
+    `  ${cost} · prefix ${m.appPrefixHash.slice(0, 12)}`,
   ].join("\n");
 }
 
@@ -461,9 +601,15 @@ async function cmdRun(args: Args): Promise<number> {
     if (event.t === "text.delta") process.stdout.write(event.text);
     if (event.t === "tool.call") process.stdout.write(`\n[tool] ${event.name} ${JSON.stringify(event.args)}\n`);
     if (event.t === "tool.result") process.stdout.write(`[result] ${event.ok ? "ok" : `error: ${String(event.error)}`}\n`);
+    if (event.t === "media.generated") {
+      const d = event.data;
+      process.stdout.write(
+        `[artifact] ${d.id} ${d.modality} (${d.mime}) · ${d.provider}/${d.model} · $${(d.costMicroUsd / 1_000_000).toFixed(6)}${d.tool === undefined ? "" : ` · ${d.tool}`}\n`,
+      );
+    }
   };
 
-  const result = await harness.run(runInput(args, input), { onEvent });
+  const result = await harness.run(await runInput(args, input), { onEvent });
   harness.close?.();
   if (!quiet) process.stdout.write("\n");
   process.stdout.write(`${metricsLine(result)}\n`);
@@ -489,7 +635,7 @@ async function cmdDev(args: Args): Promise<number> {
         process.stdout.write("ok, the next turn starts a new run\n");
         continue;
       }
-      const result = await harness.run(runInput(args, text), {
+      const result = await harness.run(await runInput(args, text), {
         onEvent: (event) => {
           if (event.t === "text.delta") process.stdout.write(event.text);
         },
@@ -633,10 +779,34 @@ async function cmdPush(args: Args): Promise<number> {
   return 0;
 }
 
+/** A modality list, with the ones the provider refuses named as failing closed. */
+function capsOf(caps: { image: boolean; audio: boolean; video: boolean }): string {
+  const native = (["image", "audio", "video"] as const).filter((m) => caps[m]);
+  const closed = (["image", "audio", "video"] as const).filter((m) => !caps[m]);
+  return native.length === 0 ? "text only" : `${native.join(" ")}${closed.length === 0 ? "" : ` (${closed.join(", ")} fails closed)`}`;
+}
+
+/** What a provider takes, in one line: native modalities, and what fails closed. */
+function inputCapabilityLine(provider: Provider): string {
+  const caps = provider.media;
+  if (caps === undefined) return "text only";
+  const native = (["image", "audio", "video"] as const).filter((modality) => caps[modality]);
+  const closed = (["image", "audio", "video"] as const).filter((modality) => !caps[modality]);
+  if (native.length === 0) return "text only";
+  return `${native.join(" ")} in${closed.length === 0 ? "" : ` · ${closed.join(" ")} fails closed`}`;
+}
+
+function mediaCapabilityLine(name: string, capabilities: { image: boolean; video: boolean; transcribe: boolean; speech: boolean } | undefined): string {
+  if (capabilities === undefined) return `${name}: none configured`;
+  const ops = (["image", "video", "transcribe", "speech"] as const).filter((op) => capabilities[op]);
+  return `${name}: ${ops.length === 0 ? "no operations" : ops.join(" ")}`;
+}
+
 async function cmdDescribe(args: Args): Promise<number> {
   const resolved = await resolveAll(args);
   const context = await loadAppContext(resolved.contextDir);
   const plan = buildCachePlan(context, { input: "" }, { maxUserBlockChars: 4000 });
+  const attachments = await attachmentsFromFlags(args);
 
   const lines = [
     `context   ${context.dir}`,
@@ -644,6 +814,16 @@ async function cmdDescribe(args: Args): Promise<number> {
     `prompt    ${String(context.systemPrompt.length)} chars`,
     `prefix    ${plan.appPrefix.hash.slice(0, 16)} · ~${String(plan.appPrefix.tokensEst)} tokens`,
     `policy    ${Object.keys(context.policy).length === 0 ? "(none)" : Object.keys(context.policy).join(", ")}`,
+    // Media: what each provider takes, and how many attachments this command was
+    // given. The prefix above is identical with and without them — that is the
+    // invariant, not a coincidence. The matrix comes from the adapters' own
+    // capability constants, so it cannot drift from what they enforce.
+    `media     openai: ${capsOf(OPENAI_MEDIA)}`,
+    `          anthropic: ${capsOf(ANTHROPIC_MEDIA)}`,
+    `          mock: ${capsOf(MOCK_MEDIA)}`,
+    `          provider: ${mediaCapabilityLine(resolved.mediaName, resolved.media?.capabilities)}`,
+    `          text: ${resolved.providerName} — ${inputCapabilityLine(resolved.provider)}`,
+    `attached  ${String(attachments.length)}${attachments.length === 0 ? "" : ` (${attachments.map((a) => `${a.name ?? a.id} ${a.mime}`).join(", ")})`}`,
     "",
     "tools:",
     ...context.toolDecls.map((decl) => {

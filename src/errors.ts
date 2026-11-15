@@ -14,6 +14,10 @@ export type ErrorCode =
   | "tool_failed"
   | "tool_indeterminate"
   | "provider_error"
+  | "media_unsupported"
+  | "media_invalid"
+  | "media_too_large"
+  | "media_provider_error"
   | "app_context_invalid"
   | "schema_unsupported"
   | "aborted"
@@ -38,5 +42,12 @@ export function isHarnessError(e: unknown): e is HarnessError {
 
 /** True when retrying the same run could plausibly produce a different outcome. */
 export function isRetryable(e: unknown): boolean {
-  return isHarnessError(e) && (e.code === "provider_error" || e.code === "tool_timeout" || e.code === "store_error");
+  return (
+    isHarnessError(e) &&
+    (e.code === "provider_error" ||
+      e.code === "tool_timeout" ||
+      e.code === "store_error" ||
+      // A media provider's own status decides; the code just says "not our bug".
+      e.code === "media_provider_error")
+  );
 }

@@ -1,4 +1,5 @@
 import { HarnessError } from "../errors.ts";
+import { attachmentMeta, attachmentTitle } from "../media/attachments.ts";
 import type { AppContext, CachePlan, CacheSegment, RunInput, ToolSchema } from "../types.ts";
 import { canonicalJson, estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 
@@ -147,8 +148,12 @@ function clampMemory(memory: string, maxChars: number): string {
 
 /**
  * The tail: everything that is allowed to vary per request. Playbooks first
- * (instructions), then the request, then attachments — so a long attachment
- * never pushes the instructions out of a truncation window.
+ * (instructions), then the request, then artifacts, then attachments — so a long
+ * attachment never pushes the instructions out of a truncation window.
+ *
+ * An attachment contributes exactly one block: its name and its metadata as
+ * canonical JSON. Bytes never come near this function (docs/MEDIA.md §1), which
+ * is why adding an image cannot change `appPrefix.hash`.
  */
 function buildTail(ctx: AppContext, input: RunInput): string {
   const parts: string[] = [];
@@ -171,6 +176,10 @@ function buildTail(ctx: AppContext, input: RunInput): string {
 
   for (const artifact of input.artifacts ?? []) {
     parts.push(section(`Artifact: ${artifact.name}`, normalizeText(artifact.text)));
+  }
+
+  for (const attachment of input.attachments ?? []) {
+    parts.push(section(`Attachment: ${attachmentTitle(attachment)}`, canonicalJson(attachmentMeta(attachment))));
   }
 
   const tail = parts.join(SEPARATOR);

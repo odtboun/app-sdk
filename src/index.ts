@@ -11,12 +11,75 @@ export { loadAppContext, defineAppContext, CONTEXT_DIR, TOOL_MODES } from "./con
 export { buildCachePlan, HOT_TOOL_LIMIT, wireRecord, assertPrefixStable } from "./context/packager.ts";
 export { parseYaml, splitFrontmatter } from "./context/yaml.ts";
 
-export { mockProvider, scriptedProvider, cacheablePrefixChars, type MockTurn, type MockOptions } from "./providers/mock.ts";
-export { openAICompatibleProvider, OPENAI_PRICING, type OpenAICompatibleOptions } from "./providers/openai.ts";
-export { anthropicProvider, ANTHROPIC_PRICING, type AnthropicOptions } from "./providers/anthropic.ts";
+export {
+  mockProvider,
+  scriptedProvider,
+  cacheablePrefixChars,
+  MOCK_MEDIA,
+  type MockTurn,
+  type MockOptions,
+} from "./providers/mock.ts";
+export {
+  openAICompatibleProvider,
+  OPENAI_PRICING,
+  OPENAI_MEDIA,
+  type OpenAICompatibleOptions,
+} from "./providers/openai.ts";
+export {
+  anthropicProvider,
+  ANTHROPIC_PRICING,
+  ANTHROPIC_MEDIA,
+  type AnthropicOptions,
+} from "./providers/anthropic.ts";
 
 export { memoryStore } from "./store/memory.ts";
 export { sqliteStore, type SqliteStoreOptions } from "./store/sqlite.ts";
+
+export {
+  mockMediaProvider,
+  type MockMediaProvider,
+  type MockMediaOptions,
+} from "./media/mock.ts";
+export { falMediaProvider, type FalOptions } from "./media/fal.ts";
+export {
+  memoryBlobStore,
+  directoryBlobStore,
+  type MemoryBlobStore,
+  type DirectoryBlobStore,
+} from "./media/blobs.ts";
+export {
+  MEDIA_TOOLS,
+  artifactId,
+  isMediaTool,
+  mediaProvenance,
+  mediaToolHandlers,
+  type MediaProvenance,
+  type MediaToolOptions,
+  type TranscriptionOutput,
+} from "./media/tools.ts";
+export {
+  DEFAULT_MEDIA_LIMITS,
+  MIME_ALLOWLIST,
+  attachmentMeta,
+  attachmentTitle,
+  base64Of,
+  dataUrlFor,
+  imageSize,
+  mimeFromExtension,
+  mimeFromMagic,
+  validateAttachments,
+} from "./media/attachments.ts";
+export {
+  DEFAULT_MEDIA_PRICING,
+  imageCostMicroUsd,
+  speechCostMicroUsd,
+  transcriptionCostMicroUsd,
+  videoCostMicroUsd,
+  type MediaPricing,
+} from "./media/pricing.ts";
+export { encodePng, crc32 } from "./media/png.ts";
+export { encodeWav, wavDurationMs } from "./media/wav.ts";
+export { encodeGif, lzwEncode } from "./media/gif.ts";
 
 export {
   RemoteHarness,

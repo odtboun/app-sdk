@@ -9,7 +9,7 @@
  */
 import { fileURLToPath } from "node:url";
 
-import { createHarness, mockProvider, openAICompatibleProvider, sqliteStore } from "../../src/index.ts";
+import { createHarness, mockMediaProvider, mockProvider, openAICompatibleProvider, sqliteStore } from "../../src/index.ts";
 import config from "./leftspin.config.ts";
 
 const contextDir = fileURLToPath(new URL("./leftspin", import.meta.url));
@@ -20,6 +20,10 @@ const harness = await createHarness({
   context: contextDir,
   // Swap this one line for `anthropicProvider({ apiKey })` and nothing else moves.
   provider: apiKey === undefined ? mockProvider() : openAICompatibleProvider({ apiKey }),
+  // Generation, transcription and speech. The handlers are registered for the
+  // media tools this context declares in `leftspin/tools/*.yaml`, because a
+  // declaration is a file and the handler is code.
+  media: mockMediaProvider(),
   tools: config.tools,
   store: sqliteStore({ path: journalPath }),
 });
@@ -40,7 +44,7 @@ process.stdout.write(
     "",
     `run ${result.runId.slice(0, 8)} → ${result.status}`,
     `  ttft ${metrics.ttftMs === null ? "-" : `${String(metrics.ttftMs)}ms`} · ${String(metrics.steps)} step(s) · in ${String(totalIn)} tok (${String(metrics.cacheReadTokens)} cached, ${hit.toFixed(0)}% hit) · out ${String(metrics.tokensOut)}`,
-    `  cost $${metrics.costUsd.toFixed(6)} · prefix ${metrics.appPrefixHash.slice(0, 12)}`,
+    `  cost $${metrics.costUsd.toFixed(6)}${metrics.mediaCostUsd > 0 ? ` (media $${metrics.mediaCostUsd.toFixed(6)})` : ""} · prefix ${metrics.appPrefixHash.slice(0, 12)}`,
     "",
   ].join("\n"),
 );

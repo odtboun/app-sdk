@@ -1,0 +1,10 @@
+description: Transcribe an audio attachment to text. Returns the text and how long the audio was.
+mode: reconcilable
+schema:
+  type: object
+  properties:
+    attachment_id:
+      type: string
+      description: id of an audio attachment in this run
+  required: [attachment_id]
+  additionalProperties: false

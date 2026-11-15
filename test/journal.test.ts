@@ -237,3 +237,29 @@ test("the memory store satisfies the same contract", async () => {
   assert.equal(record?.events?.length, 1);
   assert.deepEqual((await store.listRuns()).map((r) => r.runId), ["run-a"]);
 });
+
+test("a media.generated event round-trips, and the artifact is metadata only", async () => {
+  await withStore(async (store) => {
+    await store.createRun(INIT);
+    const generated: Event = {
+      t: "media.generated",
+      data: {
+        id: "att_2af8623086fe",
+        modality: "image",
+        mime: "image/png",
+        provider: "mock",
+        model: "mock-png-v1",
+        costMicroUsd: 3000,
+        tool: "generate_image",
+      },
+    };
+    await store.appendEvents("run-a", [generated], 5);
+    const record = await store.getRun("run-a", { events: true });
+
+    assert.deepEqual(record?.events, [generated]);
+    // Invariant 2: the journal holds an id and metadata, not a payload.
+    const serialised = JSON.stringify(record?.events);
+    assert.equal(serialised.includes("base64"), false);
+    assert.ok(serialised.length < 400, "an event that carried bytes would not be this small");
+  });
+});

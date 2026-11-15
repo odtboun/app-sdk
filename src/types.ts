@@ -41,6 +41,23 @@ export type Event =
       /** sha256 of the per-user block, or null when no user was supplied. */
       userBlockHash: string | null;
     }
+  | {
+      t: "media.generated";
+      /**
+       * Metadata only. The bytes live in a blob store; an event that carried them
+       * would put a megabyte in the journal and break MEDIA.md invariant 2.
+       */
+      data: {
+        id: string;
+        modality: Modality;
+        mime: string;
+        provider: string;
+        model: string;
+        costMicroUsd: number;
+        /** The tool that produced it, when it came from a tool call. */
+        tool?: string;
+      };
+    }
   | { t: "step.start"; step: number }
   | { t: "text.delta"; text: string }
   | { t: "tool.call"; id: string; name: string; args: unknown }
@@ -82,9 +99,126 @@ export const JOURNAL_EVENT_TYPES: readonly EventType[] = [
   "step.start",
   "tool.call",
   "tool.result",
+  "media.generated",
   "run.metrics",
   "run.end",
 ] as const;
+
+// ---------------------------------------------------------------------------
+// Media. Normative shapes live in docs/MEDIA.md; this is the TypeScript form.
+//
+// The one rule: **bytes never enter the prefix**, and never enter the journal
+// either. An attachment is a reference plus metadata; the bytes sit in a blob
+// store that the caller owns (a directory, an object store, the runtime).
+// ---------------------------------------------------------------------------
+
+export type Modality = "image" | "audio" | "video";
+
+/**
+ * A reference to one image, audio file or clip.
+ *
+ * `duration_ms` is snake_case on purpose: it is the field name in the wire
+ * contract, and renaming it here would mean two names for one thing.
+ */
+export interface Attachment {
+  /** Stable reference — a content hash, an artifact id, or an opaque key. */
+  id: string;
+  modality: Modality;
+  mime: string;
+  /** Shown to the model in the tail block; falls back to `id`. */
+  name?: string;
+  /** Size in bytes, when known. */
+  bytes?: number;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+  /** Set when the media is already fetchable: an adapter may send this instead of bytes. */
+  url?: string;
+}
+
+/**
+ * A piece of message content. Text-only messages keep `content: string`, so the
+ * wire format of every existing request is unchanged.
+ */
+export type ContentPart = { type: "text"; text: string } | { type: "attachment"; ref: string };
+
+/** What a media provider can do. See docs/MEDIA.md §6. */
+export interface MediaCapabilities {
+  image: boolean;
+  video: boolean;
+  transcribe: boolean;
+  speech: boolean;
+}
+
+/** What a *text* provider accepts on the wire. See docs/MEDIA.md §5. */
+export interface MediaInputCapabilities {
+  image: boolean;
+  audio: boolean;
+  video: boolean;
+}
+
+/**
+ * An attachment plus provenance and cost, so generated media can be fed back in
+ * as the next turn's input.
+ */
+export interface MediaResult extends Attachment {
+  provider: string;
+  model: string;
+  /** The provider's own unit, converted to micro-dollars. MEDIA.md §8. */
+  costMicroUsd: number;
+  prompt?: string;
+}
+
+export interface Transcription {
+  text: string;
+  durationMs: number;
+}
+
+/**
+ * Binary out is a separate provider class, called from a tool (here) or a
+ * workflow step (in the runtime), so it inherits durability and exactly-once
+ * accounting.
+ */
+export interface MediaProvider {
+  readonly name: string;
+  readonly capabilities: MediaCapabilities;
+  generateImage(req: {
+    prompt: string;
+    negativePrompt?: string;
+    width?: number;
+    height?: number;
+    seed?: number;
+  }): Promise<MediaResult>;
+  generateVideo(req: {
+    prompt: string;
+    durationSec?: number;
+    aspect?: "16:9" | "9:16" | "1:1";
+    reference?: Attachment;
+  }): Promise<MediaResult>;
+  transcribe(req: { attachment: Attachment }): Promise<Transcription>;
+  speak(req: { text: string; voice?: string }): Promise<MediaResult>;
+}
+
+/**
+ * Where attachment bytes live. Deliberately tiny: the harness never invents
+ * storage, it asks the caller. A `MemoryBlobStore` and a directory store ship in
+ * `src/media/blobs.ts`.
+ */
+export interface BlobStore {
+  get(id: string): Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  put?(id: string, data: Uint8Array): Promise<void> | void;
+}
+
+/** Turns a clip into image attachments. The caller's pipeline, never bundled. */
+export type FrameExtractor = (attachment: Attachment) => Promise<Attachment[]>;
+
+/** Defaults from docs/MEDIA.md §7. Every field is overridable. */
+export interface MediaLimits {
+  maxAttachments: number;
+  maxBytesPerAttachment: number;
+  maxBytesTotal: number;
+}
+
 
 // ---------------------------------------------------------------------------
 // Provider contract. Adapters normalise their wire format into ChatEvent.
@@ -94,7 +228,11 @@ export type ChatRole = "system" | "user" | "assistant" | "tool";
 
 export interface ChatMessage {
   role: ChatRole;
-  content: string;
+  /**
+   * Text, or text plus attachment references. A string stays a string for the
+   * text-only case so the wire format of every existing request is unchanged.
+   */
+  content: string | ContentPart[];
   /** Set on role:"tool" messages. */
   toolCallId?: string;
   toolName?: string;
@@ -134,6 +272,14 @@ export interface ChatRequest {
   temperature?: number;
   maxTokens?: number;
   responseFormat?: { type: "json_object" };
+  /**
+   * The attachments this request's content parts may reference. Metadata only:
+   * an adapter resolves `ref` → attachment → native part, and reads the bytes
+   * from `blobs` when it needs them inline.
+   */
+  attachments?: Attachment[];
+  /** Where the inline bytes come from. Absent means url-only or metadata-only. */
+  blobs?: BlobStore;
   /** Always true: the harness never issues a non-streaming call. */
   stream: true;
 }
@@ -188,6 +334,12 @@ export interface Provider {
   /** Used when neither the run nor the app context names a model. */
   defaultModel?: string;
   pricing: Pricing;
+  /**
+   * What this provider accepts as *input*. Absent means "text only", which is
+   * what keeps an adapter that has not been updated failing closed rather than
+   * silently dropping an attachment.
+   */
+  media?: MediaInputCapabilities;
   stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent>;
   countTokens?(text: string): number;
 }
@@ -331,6 +483,11 @@ export interface ToolCtx {
   idempotencyKey: string;
   signal: AbortSignal;
   log: (message: string, fields?: Record<string, unknown>) => void;
+  /**
+   * This run's attachments, metadata only. A media tool needs it to resolve an
+   * attachment id the model passed as an argument.
+   */
+  attachments?: Attachment[];
 }
 
 export interface Tool {
@@ -369,6 +526,12 @@ export interface RunInput {
   playbooks?: string[];
   /** Text attachments, appended to the tail after the input. Text only in v1. */
   artifacts?: Array<{ name: string; text: string }>;
+  /**
+   * Media input. Metadata only — the bytes are read from `blobs` when an adapter
+   * needs them inline. Never serialised into the prefix: one `# Attachment:`
+   * block per attachment is appended to the tail, after the request.
+   */
+  attachments?: Attachment[];
   budget?: Budget;
   model?: string;
   /** Resume a journaled run. Everything already committed is replayed, not repeated. */
@@ -385,6 +548,11 @@ export interface RunMetrics {
   tokensOut: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Token cost. Media is priced per image/second/minute/kchar, see below. */
+  llmCostUsd: number;
+  /** Everything generated, transcribed or spoken during the run. */
+  mediaCostUsd: number;
+  /** llmCostUsd + mediaCostUsd. One number to put in a budget check. */
   costUsd: number;
   appPrefixHash: string;
   userBlockHash: string | null;
@@ -401,6 +569,8 @@ export interface RunResult {
   /** Every event of the run, including replayed ones. */
   events: Event[];
   steps: StepRecord[];
+  /** Every artifact this run produced, in order. Attachments, plus provenance. */
+  artifacts: MediaResult[];
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +675,21 @@ export interface HarnessOptions {
   tools?: Tool[];
   limits?: Partial<HarnessLimits>;
   journal?: JournalOptions;
+  /**
+   * Generation, transcription and speech. When present, the four media tools
+   * (`generate_image`, `generate_video`, `transcribe`, `speak`) are registered
+   * for every one of them the app context declares in `tools/*.yaml`.
+   */
+  media?: MediaProvider;
+  /** Where attachment bytes live. Required for inline (base64) providers. */
+  blobs?: BlobStore;
+  /**
+   * Video in, honestly: no text provider accepts a clip. Supply a hook that
+   * turns one into image attachments, or video input fails closed.
+   */
+  frameExtractor?: FrameExtractor;
+  /** Defaults from docs/MEDIA.md §7. */
+  mediaLimits?: Partial<MediaLimits>;
   /** Injected clock. Only ever used for timings and journal fields, never the prefix. */
   now?: () => number;
   appId?: string;

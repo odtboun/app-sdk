@@ -1,5 +1,14 @@
 import { HarnessError } from "../errors.ts";
-import type { ChatEvent, ChatMessage, ChatRequest, Pricing, Provider } from "../types.ts";
+import { assertMediaInput, base64Of, findAttachment, requireAttachmentBytes } from "../media/attachments.ts";
+import type {
+  ChatEvent,
+  ChatMessage,
+  ChatRequest,
+  ContentPart,
+  MediaInputCapabilities,
+  Pricing,
+  Provider,
+} from "../types.ts";
 import { openStream, parseJsonFrame } from "./http.ts";
 import { readSse } from "./sse.ts";
 
@@ -50,6 +59,9 @@ const FALLBACK_PRICING: Pricing = {
   cacheWritePerMTok: 3.75,
 };
 
+/** docs/MEDIA.md §5, the `anthropic` row: images native, audio and video fail closed. */
+export const ANTHROPIC_MEDIA: MediaInputCapabilities = { image: true, audio: false, video: false };
+
 interface AnthropicEvent {
   type?: string;
   index?: number;
@@ -76,8 +88,12 @@ export function anthropicProvider(options: AnthropicOptions): Provider {
     name: "anthropic",
     defaultModel,
     pricing,
+    media: ANTHROPIC_MEDIA,
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
+      // Mapping happens before the fetch: an audio or video part is a typed
+      // `media_unsupported` here, never a 400 after the request was paid for.
+      const messages = await toAnthropicMessages(req.messages, req, "anthropic");
       const body = {
         model: req.model === "" ? defaultModel : req.model,
         max_tokens: req.maxTokens ?? options.maxTokens ?? 4096,
@@ -87,7 +103,7 @@ export function anthropicProvider(options: AnthropicOptions): Provider {
           text: segment.text,
           ...(segment.breakpoint === true ? { cache_control: { type: "ephemeral" } } : {}),
         })),
-        messages: toAnthropicMessages(req.messages),
+        messages,
         ...(req.tools !== undefined && req.tools.length > 0
           ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.schema })) }
           : {}),
@@ -179,11 +195,21 @@ function mapStop(reason: string): "stop" | "tool_calls" | "length" | "error" {
 
 type Block =
   | { type: "text"; text: string }
+  | {
+      type: "image";
+      source: { type: "base64"; media_type: string; data: string } | { type: "url"; url: string };
+    }
   | { type: "tool_use"; id: string; name: string; input: unknown }
   | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
 
-function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "user" | "assistant"; content: Block[] }> {
-  const out: Array<{ role: "user" | "assistant"; content: Block[] }> = [];
+type Turn = { role: "user" | "assistant"; content: Block[] };
+
+async function toAnthropicMessages(
+  messages: ChatMessage[],
+  req: ChatRequest,
+  providerName: string,
+): Promise<Turn[]> {
+  const out: Turn[] = [];
 
   for (const message of messages) {
     if (message.role === "system") continue; // system is a top-level field
@@ -192,9 +218,9 @@ function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "user" | "a
       const block: Block = {
         type: "tool_result",
         tool_use_id: message.toolCallId ?? "",
-        content: message.content,
+        content: typeof message.content === "string" ? message.content : textOfParts(message.content),
       };
-      const last = out[out.length - 1];
+      const last: Turn | undefined = out[out.length - 1];
       // Consecutive tool results are one user turn, and a tool_result cannot
       // follow an assistant turn that is itself a tool_result.
       if (last !== undefined && last.role === "user" && last.content.every((b) => b.type === "tool_result")) {
@@ -206,7 +232,7 @@ function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "user" | "a
     }
 
     const blocks: Block[] = [];
-    if (message.content !== "") blocks.push({ type: "text", text: message.content });
+    blocks.push(...(await toAnthropicBlocks(message.content, req, providerName)));
     for (const call of message.toolCalls ?? []) {
       blocks.push({ type: "tool_use", id: call.id, name: call.name, input: parseArgs(call.args) });
     }
@@ -215,6 +241,47 @@ function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "user" | "a
   }
 
   return out;
+}
+
+/** Text first, then each image in the order the caller listed it. */
+async function toAnthropicBlocks(
+  content: ChatMessage["content"],
+  req: ChatRequest,
+  providerName: string,
+): Promise<Block[]> {
+  if (typeof content === "string") return content === "" ? [] : [{ type: "text", text: content }];
+
+  const blocks: Block[] = [];
+  for (const part of content as ContentPart[]) {
+    if (part.type === "text") {
+      if (part.text !== "") blocks.push({ type: "text", text: part.text });
+      continue;
+    }
+    const attachment = findAttachment(req, part.ref);
+    assertMediaInput(providerName, ANTHROPIC_MEDIA, attachment);
+    if (attachment.url !== undefined) {
+      blocks.push({ type: "image", source: { type: "url", url: attachment.url } });
+      continue;
+    }
+    // The only modality past the capability check is image, so the media type is
+    // one of the four Anthropic documents.
+    blocks.push({
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: attachment.mime,
+        data: base64Of(await requireAttachmentBytes(req, attachment)),
+      },
+    });
+  }
+  return blocks;
+}
+
+function textOfParts(parts: ContentPart[]): string {
+  return parts
+    .filter((part): part is { type: "text"; text: string } => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
 }
 
 function parseArgs(raw: string): unknown {
