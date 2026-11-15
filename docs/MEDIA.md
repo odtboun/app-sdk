@@ -96,7 +96,7 @@ metadata even when it cannot see the pixels — and it is what a resumed or repl
 A capability is either **native** (the provider takes this modality on the wire), **via hook** (a supplied
 function converts it), or **fails closed** (typed error before any spend). Never silently dropped.
 
-| Provider | image in | audio in | video in | image out | video out | audio out |
+| Text provider | image in | audio in | video in | image out | video out | audio out |
 |---|---|---|---|---|---|---|
 | `openai` (chat completions) | native — `image_url` part | native — `input_audio` part (audio-capable models only) | **fails closed** | tool | tool | tool |
 | `anthropic` | native — `image` block (base64 or url) | **fails closed** | **fails closed** | tool | tool | tool |
@@ -105,21 +105,44 @@ function converts it), or **fails closed** (typed error before any spend). Never
 "fails closed" means `HarnessError("media_unsupported")` with the modality and provider named in the
 message, raised before the request is sent. It is never a downgrade to text-only.
 
-**Video in, honestly:** neither text provider accepts video. v1 supports video attachments as
-*references* — stored, described in the tail, billable when a media provider touches them — and offers a
-`frameExtractor` hook: a caller-supplied async function `(attachment) => Attachment[]` that turns a clip
-into image attachments. With no hook configured, video on a text provider fails closed with a message
-that says exactly that. No ffmpeg is bundled, on either side; transcoding is the caller's pipeline.
+### Video in: three routes, and Fal is the one that actually does it
 
-## 6. Media provider (generation, transcription, speech)
+No **chat** provider in scope accepts video — that part is true, and it is why video needs its own route.
+Fal does accept video, in two different shapes, and both are in v1:
 
-Text providers answer text. Binary out is a separate provider class, called from a **tool** (in the
-harness) or a **workflow step** (in the runtime), so it inherits durability and exactly-once accounting.
+| Fal capability | Endpoint (model id from config, never hardcoded) | Shape |
+|---|---|---|
+| **video understanding** (video → text) | `fal-ai/video-understanding` (input `{video_url, prompt}` → `{output}`), or `fal-ai/marlin` (`{scene, events, text}`) | job call, per second |
+| **video to video** (video → video) | `fal-ai/kling-video/…/video-to-video/{edit,reference}`, `fal-ai/wan/…/video-to-video`, `fal-ai/ltx-2-19b/video-to-video` — all require `{prompt, video_url}` | job call, per second |
+
+So a video attachment is resolved by trying, in order:
+
+1. **`frameExtractor` hook** — a caller-supplied `(attachment) => Attachment[]`. Cheapest, keeps the
+   provider in the text path, and the caller's pipeline owns decoding.
+2. **`mediaProvider.understandVideo`** — one journaled call that returns a text description, which goes
+   into the user turn (`# Video: <name>` + the description). This is the default when a media provider
+   with `videoUnderstanding` is configured.
+3. **fail closed** — `media_unsupported`, naming both routes in the message.
+
+Whichever route runs, the video keeps its tail block, the bytes never enter the prefix, and the run
+records which route produced the text.
+
+**Fal needs a reachable URL.** Both Fal shapes take `video_url`, not inline bytes: an attachment must
+carry `url` (the runtime serves artifacts at `public_base_url`), or the call is `media_invalid` before any
+spend. That is a deployment fact, not a limitation to discover later.
+
+## 6. Media provider (generation, transcription, speech, video)
+
+Text providers answer text. Binary in *or* out beyond images/audio is a separate provider class, called
+from a **tool** (in the harness) or a **workflow step** (in the runtime), so it inherits durability and
+exactly-once accounting.
 
 ```ts
 export interface MediaCapabilities {
   image: boolean;
   video: boolean;
+  /** video -> text. The route that lets a chat workflow understand a clip. */
+  videoUnderstanding: boolean;
   transcribe: boolean;
   speech: boolean;
 }
@@ -128,11 +151,18 @@ export interface MediaProvider {
   readonly name: string;
   readonly capabilities: MediaCapabilities;
   generateImage(req: { prompt: string; negativePrompt?: string; width?: number; height?: number; seed?: number }): Promise<MediaResult>;
+  /** A video `reference` makes this video-to-video; the provider needs `reference.url`. */
   generateVideo(req: { prompt: string; durationSec?: number; aspect?: "16:9" | "9:16" | "1:1"; reference?: Attachment }): Promise<MediaResult>;
+  /** video -> text, one journaled call. `prompt` is the question or the caption instruction. */
+  understandVideo(req: { attachment: Attachment; prompt: string; detailed?: boolean }): Promise<{ text: string; durationMs: number }>;
   transcribe(req: { attachment: Attachment }): Promise<{ text: string; durationMs: number }>;
   speak(req: { text: string; voice?: string }): Promise<MediaResult>;
 }
 ```
+
+`generateVideo` with a **video** reference is video-to-video (Fal: Kling / Wan / LTX-2, all
+`{prompt, video_url}`); with an **image** reference it is image-to-video; with none, text-to-video.
+`understandVideo` is what a chat workflow calls when it is handed a clip it cannot see.
 
 ```json
 {
@@ -168,7 +198,8 @@ recorded with the unit the provider bills in:
 | Operation | Unit | Example price |
 |---|---|---|
 | image generation | `image` | 3,000 µ$ per image |
-| video generation | `second` | 40,000 µ$ per second |
+| video generation (incl. video-to-video) | `second` | 40,000 µ$ per second |
+| video understanding | `second` of video | 2,000 µ$ per second (Fal lists $0.01 per 5 s) |
 | transcription | `minute` (audio) | 6,000 µ$ per minute |
 | speech synthesis | `kchar` | 15,000 µ$ per 1,000 characters |
 
@@ -193,13 +224,19 @@ Input attachments are not billed by the harness or the runtime — the provider 
 5. Generation is a journaled step: a resumed run does not pay for it twice.
 6. The mock produces **real files** — a decodable PNG, a valid RIFF/WAVE, a playable GIF — so the tests
    assert bytes, not promises.
+7. Understanding a clip is a journaled step: one provider call per run, replayed from the journal on
+   resume, never billed twice.
+8. A video is resolved by hook, then by the media provider, then it fails — in that order, and the run
+   records which route produced the text.
 
 ## 11. Not in v1
 
 - Bundled transcoding or frame extraction (no ffmpeg, no `image` crate) — hooks only.
 - Duplex / streaming audio (a live voice call). Audio in and out exist; real-time does not.
 - Video with audio tracks as *output*; a generated clip is silent.
-- Provider-native video input. No text provider in scope accepts it.
+- Provider-native video input on a **chat** provider. OpenAI and Anthropic take images and audio only;
+  video reaches a model through Fal (understanding) or through frames, never as a chat part.
+- Local frame extraction or transcoding. `frameExtractor` is a hook, not a bundled pipeline.
 - Per-region media processing or a CDN in front of the blob store.
 
 ---
@@ -235,3 +272,36 @@ Recorded where §1–§11 left a choice to the implementation. Nothing above cha
 8. **No default Fal model ids.** `falMediaProvider` requires `imageModel`/`FAL_IMAGE_MODEL` (and the
    video/TTS/STT equivalents) and fails at construction without them; an invented id would fail later, in
    someone else's service, with a 404.
+9. **`video.describe` is journaled at step `-1`.** Route two (§5) is one journaled step, but it is not a
+   *model* step: no provider call, no tokens, no place in the conversation. Writing it at step 0 would make
+   a resume attach a `video.describe` tool call to the assistant message of the model's first step, i.e. the
+   model would see a tool it never called. A step number no model step can occupy keeps it in the journal
+   (where exactly-once lives) and out of the prompt. Its result is shaped like a media-tool result
+   (`media` + `provider` + `model` + `costMicroUsd`), so the existing provenance path counts the cost and
+   emits `media.generated` with `tool: "video.describe"` on a fresh run *and* on a resume — one place.
+10. **Where the description sits in the tail.** The `# Video: <name>` block is printed **immediately after
+    that attachment's own `# Attachment:` block**, not in a separate list at the end: the clip and what was
+    understood about it stay adjacent, so a reader never has to match ids. It is normalised (LF, no
+    trailing whitespace) and capped at 4,000 characters before it is journaled, so a replay carries the
+    same bytes. `appPrefixHash` is untouched either way — the note only ever reaches the tail.
+11. **Resolution order, and the case in between.** §5's order is (1) `frameExtractor`, (2)
+    `mediaProvider.understandVideo`, (3) fail closed. One case sits between (2) and (3): a *text* provider
+    that declares `video` — in v1 that is the mock, which "sees name + metadata" — needs no conversion, so
+    it keeps the attachment as-is instead of paying for a description. The CLI's `--no-video-in` flag exists
+    to force route two in a local demo with exactly that provider; with a real provider it is unnecessary,
+    because OpenAI and Anthropic do not take a clip.
+12. **Cost for a clip with no duration.** §8 bills understanding per second of video. The harness bills
+    `understandVideo`'s own `durationMs`, then `Attachment.duration_ms`, then **5 s** — never zero. The
+    CLI reads the duration out of the MP4 `mvhd` box (`mp4DurationMs`, the same header-field approach as
+    `imageSize`); WebM has no such reader, so a `.webm` bills the 5 s fallback.
+13. **Fal's video calls are bindings, not branches.** `VideoUnderstandingSpec` and
+    `VideoGenerationSpec` carry the endpoint, headers, body field names and the dotted response path; the
+    queue executor (submit → poll → fetch) is written once. `fal-ai/video-understanding`
+    (`textPath: "output"`, `{video_url, prompt, detailed_analysis?}`) and `fal-ai/marlin`
+    (`textPath: "text"`, `{scene, events[], text}`) are two exported constants over one executor, and
+    video-to-video vs image-to-video is which field the reference url lands in. A third model is a table
+    entry. Note that no test opens a socket: the bodies and the pre-fetch guards are asserted against a
+    fake `fetch`, which proves the package's half and not Fal's.
+14. **A generated clip records its shape.** `MediaResult.mode` is `text-to-video`, `image-to-video` or
+    `video-to-video`, decided by the reference's modality, and it is part of the journaled tool result — so
+    "was this an edit of my clip or a fresh generation" is answerable afterwards without a mapping table.

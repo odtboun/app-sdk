@@ -1,4 +1,4 @@
-import type { MediaCapabilities, MediaProvider, MediaResult } from "../types.ts";
+import type { MediaCapabilities, MediaProvider, MediaResult, VideoMode } from "../types.ts";
 import { sha256Hex } from "../util/canonical.ts";
 import { DEFAULT_MEDIA_PRICING, imageCostMicroUsd, speechCostMicroUsd, type MediaPricing } from "./pricing.ts";
 import { encodeGif } from "./gif.ts";
@@ -35,7 +35,23 @@ export interface MockMediaProvider extends MediaProvider {
   readonly calls: number;
 }
 
-const CAPABILITIES: MediaCapabilities = { image: true, video: true, transcribe: true, speech: true };
+const CAPABILITIES: MediaCapabilities = {
+  image: true,
+  video: true,
+  videoUnderstanding: true,
+  transcribe: true,
+  speech: true,
+};
+
+/**
+ * The fixed phrase `understandVideo` returns. It is deliberately not derived
+ * from pixels: no decoder, no ffmpeg, nothing to be wrong about. What varies is
+ * the attachment's own metadata, which is what a test can assert against.
+ */
+const VIDEO_DESCRIPTION = "a short clip with no audio track, described without decoding it";
+
+/** docs/MEDIA.md §8: a clip usually bills a few seconds, so a missing duration is 5 s. */
+const DEFAULT_VIDEO_MS = 5_000;
 
 export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProvider {
   const name = options.name ?? "mock";
@@ -99,7 +115,18 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
       const width = options.imageWidth ?? 64;
       const height = options.imageHeight ?? 64;
       const seconds = Math.max(0.2, Math.min(10, req.durationSec ?? 1));
-      const seed = seedOf(["video", name, req.prompt, String(seconds), req.aspect ?? ""].join("\u0000"));
+      // A reference changes what the clip *is*: image-to-video animates a still,
+      // video-to-video edits a clip (docs/MEDIA.md §6). Both are recorded, and
+      // both change the bytes so the artifact id says which one happened.
+      const mode: VideoMode =
+        req.reference === undefined
+          ? "text-to-video"
+          : req.reference.modality === "video"
+            ? "video-to-video"
+            : "image-to-video";
+      const seed = seedOf(
+        ["video", name, req.prompt, String(seconds), req.aspect ?? "", mode, req.reference?.id ?? ""].join("\u0000"),
+      );
       // Two frames of a four-colour palette: enough to be a real animation, and
       // the format the contract names for the mock's video output (a GIF).
       const palette: Array<[number, number, number]> = [
@@ -127,9 +154,30 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
           model: "mock-gif-v1",
           costMicroUsd: Math.round(seconds * pricing.videoMicroUsdPerSecond),
           prompt: req.prompt,
+          mode,
         },
         bytes,
       );
+    },
+
+    /**
+     * Deterministic video understanding: the clip is never decoded, so the text
+     * is its metadata plus one fixed phrase, and the duration is the clip's own.
+     * Cost is priced by the caller (the harness) per second of that duration,
+     * at §8's 2,000 µ$/s — the same table this provider uses for its media.
+     */
+    async understandVideo(req) {
+      calls += 1;
+      const { attachment } = req;
+      const durationMs =
+        attachment.duration_ms !== undefined && attachment.duration_ms > 0 ? attachment.duration_ms : DEFAULT_VIDEO_MS;
+      const label = attachment.name ?? attachment.id;
+      const seconds = (durationMs / 1000).toFixed(1);
+      const detailed = req.detailed === true ? " Detailed pass: frame-by-frame, no audio track." : "";
+      return {
+        text: `${label} is ${VIDEO_DESCRIPTION}. It is ${seconds} s of ${attachment.mime}.${detailed}`,
+        durationMs,
+      };
     },
 
     async transcribe(req) {

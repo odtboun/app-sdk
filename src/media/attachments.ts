@@ -273,6 +273,61 @@ export function mimeFromMagic(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+/**
+ * Duration of an MP4 by walking to `moov/mvhd`, the one box that carries it.
+ *
+ * Same spirit as `imageSize`: a header field, not decoding. Undefined is a
+ * legitimate answer — WebM, a fragmented file, a truncated download — and the
+ * caller falls back to docs/MEDIA.md §8's 5 s, which errs high rather than
+ * billing a clip at zero.
+ */
+export function mp4DurationMs(bytes: Uint8Array): number | undefined {
+  if (bytes.length < 16) return undefined;
+
+  const mvhd = (start: number, end: number): number | undefined => {
+    const limit = Math.min(end, bytes.length);
+    for (let offset = start; offset + 16 <= limit; ) {
+      const size = u32be(bytes, offset);
+      const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+      if (size < 8) return undefined;
+      if (type === "mvhd") return readMvhd(offset);
+      offset += size;
+    }
+    return undefined;
+  };
+
+  const readMvhd = (offset: number): number | undefined => {
+    // Box header (8) + version/flags (4) + creation (4|8) + modification (4|8),
+    // then timescale and duration.
+    const version = bytes[offset + 8] as number;
+    if (version === 1) {
+      if (offset + 44 > bytes.length) return undefined;
+      const timescale = u32be(bytes, offset + 28);
+      const high = u32be(bytes, offset + 32);
+      const low = u32be(bytes, offset + 36);
+      if (timescale === 0) return undefined;
+      return Math.round(((high * 0x1_0000_0000 + low) / timescale) * 1000);
+    }
+    if (offset + 28 > bytes.length) return undefined;
+    const timescale = u32be(bytes, offset + 20);
+    const duration = u32be(bytes, offset + 24);
+    if (timescale === 0) return undefined;
+    return Math.round((duration / timescale) * 1000);
+  };
+
+  for (let offset = 0; offset + 8 <= bytes.length; ) {
+    const size = u32be(bytes, offset);
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+    // A 64-bit box size is legal but not something this reader chases.
+    if (size < 8) return undefined;
+    const end = offset + size;
+    if (type === "moov") return mvhd(offset + 8, end);
+    if (type === "mvhd") return readMvhd(offset);
+    offset = end;
+  }
+  return undefined;
+}
+
 function u16be(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset] as number) << 8) | (bytes[offset + 1] as number);
 }

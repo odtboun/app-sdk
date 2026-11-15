@@ -32,6 +32,14 @@ const SEPARATOR = "\n\n";
 export interface PlanOptions {
   maxUserBlockChars: number;
   hotToolLimit?: number;
+  /**
+   * Per-attachment prose to place directly under that attachment's own tail
+   * block. The harness fills this with a video description produced by
+   * `mediaProvider.understandVideo` (docs/MEDIA.md §5, route two), so the note
+   * sits with the clip it describes rather than in a second, disconnected list.
+   * Tail only — the prefix is unaffected, which is the point.
+   */
+  attachmentNotes?: Readonly<Record<string, string>>;
 }
 
 export function buildCachePlan(ctx: AppContext, input: RunInput, opts: PlanOptions): CachePlan {
@@ -49,7 +57,7 @@ export function buildCachePlan(ctx: AppContext, input: RunInput, opts: PlanOptio
   ]);
 
   const userBlockBytes = buildUserBlock(input, opts.maxUserBlockChars);
-  const tail = buildTail(ctx, input);
+  const tail = buildTail(ctx, input, opts.attachmentNotes ?? {});
 
   const segments: CacheSegment[] = [{ text: systemBytes, breakpoint: true }];
   if (userBlockBytes !== null) segments.push({ text: userBlockBytes, breakpoint: true });
@@ -154,8 +162,13 @@ function clampMemory(memory: string, maxChars: number): string {
  * An attachment contributes exactly one block: its name and its metadata as
  * canonical JSON. Bytes never come near this function (docs/MEDIA.md §1), which
  * is why adding an image cannot change `appPrefix.hash`.
+ *
+ * A note for that attachment (today: a video description) is a second block
+ * printed immediately after the attachment's own, so the clip and what was
+ * understood about it stay adjacent — a caller reading the tail top to bottom
+ * never has to match ids to find out which description belongs to which video.
  */
-function buildTail(ctx: AppContext, input: RunInput): string {
+function buildTail(ctx: AppContext, input: RunInput, notes: Readonly<Record<string, string>>): string {
   const parts: string[] = [];
 
   for (const name of input.playbooks ?? []) {
@@ -180,6 +193,12 @@ function buildTail(ctx: AppContext, input: RunInput): string {
 
   for (const attachment of input.attachments ?? []) {
     parts.push(section(`Attachment: ${attachmentTitle(attachment)}`, canonicalJson(attachmentMeta(attachment))));
+    // `Object.hasOwn`, not a truthiness check on `notes[id]`: a key that happens
+    // to be "constructor" must not read through the prototype chain.
+    const note = Object.hasOwn(notes, attachment.id) ? notes[attachment.id] : undefined;
+    if (note !== undefined && note !== "") {
+      parts.push(section(`Video: ${attachmentTitle(attachment)}`, note));
+    }
   }
 
   const tail = parts.join(SEPARATOR);

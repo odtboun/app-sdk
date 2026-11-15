@@ -8,6 +8,8 @@
  *   2. Nothing here may describe behaviour that is not testable from `node --test`.
  */
 
+import type { MediaPricing } from "./media/pricing.ts";
+
 // ---------------------------------------------------------------------------
 // Task shapes (T1–T9). Naming them is what stops the loop special-casing verticals.
 // ---------------------------------------------------------------------------
@@ -146,6 +148,8 @@ export type ContentPart = { type: "text"; text: string } | { type: "attachment";
 export interface MediaCapabilities {
   image: boolean;
   video: boolean;
+  /** video -> text. The route that lets a chat workflow understand a clip. */
+  videoUnderstanding: boolean;
   transcribe: boolean;
   speech: boolean;
 }
@@ -167,7 +171,16 @@ export interface MediaResult extends Attachment {
   /** The provider's own unit, converted to micro-dollars. MEDIA.md §8. */
   costMicroUsd: number;
   prompt?: string;
+  /**
+   * Which shape of video generation produced this clip: text-to-video,
+   * image-to-video or video-to-video (docs/MEDIA.md §6). Absent for anything
+   * that is not a generated clip.
+   */
+  mode?: VideoMode;
 }
+
+/** The three shapes `generateVideo` can take. */
+export type VideoMode = "text-to-video" | "image-to-video" | "video-to-video";
 
 export interface Transcription {
   text: string;
@@ -195,6 +208,13 @@ export interface MediaProvider {
     aspect?: "16:9" | "9:16" | "1:1";
     reference?: Attachment;
   }): Promise<MediaResult>;
+  /**
+   * video -> text (docs/MEDIA.md §5). The route that lets a chat workflow
+   * understand a clip it cannot see: `prompt` is the question or the caption
+   * instruction. A provider that cannot do this throws
+   * `HarnessError("media_unsupported")` naming itself, before any spend.
+   */
+  understandVideo(req: { attachment: Attachment; prompt: string; detailed?: boolean }): Promise<Transcription>;
   transcribe(req: { attachment: Attachment }): Promise<Transcription>;
   speak(req: { text: string; voice?: string }): Promise<MediaResult>;
 }
@@ -678,16 +698,22 @@ export interface HarnessOptions {
   /**
    * Generation, transcription and speech. When present, the four media tools
    * (`generate_image`, `generate_video`, `transcribe`, `speak`) are registered
-   * for every one of them the app context declares in `tools/*.yaml`.
+   * for every one of them the app context declares in `tools/*.yaml`, and a
+   * video attachment can be understood by it (docs/MEDIA.md §5).
    */
   media?: MediaProvider;
   /** Where attachment bytes live. Required for inline (base64) providers. */
   blobs?: BlobStore;
   /**
-   * Video in, honestly: no text provider accepts a clip. Supply a hook that
-   * turns one into image attachments, or video input fails closed.
+   * Video in, route one of three (docs/MEDIA.md §5). Supply a hook that turns a
+   * clip into image attachments and it wins: the cheapest route, and the caller's
+   * pipeline owns the decoding. Without one, a media provider that declares
+   * `videoUnderstanding` describes the clip in one journaled step (§5, route
+   * two). With neither, video input fails closed, naming both.
    */
   frameExtractor?: FrameExtractor;
+  /** Defaults from docs/MEDIA.md §8. Video understanding is priced per second of clip. */
+  mediaPricing?: MediaPricing;
   /** Defaults from docs/MEDIA.md §7. */
   mediaLimits?: Partial<MediaLimits>;
   /** Injected clock. Only ever used for timings and journal fields, never the prefix. */

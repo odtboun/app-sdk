@@ -1,5 +1,5 @@
 import { HarnessError } from "../errors.ts";
-import type { Attachment, BlobStore, MediaCapabilities, MediaProvider, MediaResult } from "../types.ts";
+import type { Attachment, BlobStore, MediaCapabilities, MediaProvider, MediaResult, Transcription } from "../types.ts";
 import { sha256Hex } from "../util/canonical.ts";
 import { DEFAULT_MEDIA_PRICING, imageCostMicroUsd, speechCostMicroUsd, type MediaPricing } from "./pricing.ts";
 
@@ -8,13 +8,19 @@ import { DEFAULT_MEDIA_PRICING, imageCostMicroUsd, speechCostMicroUsd, type Medi
  *
  * Three deliberate choices:
  *
- * 1. **Model ids come from config or the environment.** There is no default id,
- *    because an invented one fails at runtime with a 404 and a stack trace from
- *    someone else's service. Set `imageModel` / `FAL_IMAGE_MODEL` and so on.
- * 2. **Nothing here is verified in CI.** This file is not exercised by the test
- *    suite: the contract (submit → poll → fetch output) is Fal's, and pretending
- *    otherwise with a stub would prove nothing. `AGENTS.md` says not to claim a
- *    live verification, and this comment is the honest version.
+ * 1. **Model ids come from config or the environment.** There is no default id for
+ *    generation, because an invented one fails at runtime with a 404 and a stack
+ *    trace from someone else's service. Set `imageModel` / `FAL_IMAGE_MODEL` and
+ *    so on. The one exception is video understanding (`fal-ai/video-understanding`),
+ *    which is versioned by Fal and is the route that makes video input work at all.
+ * 2. **Nothing here is verified live.** No test opens a socket to Fal: the
+ *    contract (submit → poll → fetch output) is Fal's, and pretending otherwise
+ *    with a stub would prove nothing about the real service. What *is* tested,
+ *    against a fake `fetch` in-process, is the part this package owns: the exact
+ *    request bodies (`{video_url, prompt, detailed_analysis?}`,
+ *    `{prompt, video_url}`) and the url guards that fail before any fetch.
+ *    `AGENTS.md` says not to claim a live verification, and this comment is the
+ *    honest version.
  * 3. **Cost is a snapshot you own.** Fal prices per model and changes them; the
  *    micro-dollar figure is computed from `pricing`, defaulting to the contract's
  *    example units (§8). Pass your own table to bill accurately.
@@ -27,6 +33,23 @@ export interface FalOptions {
   videoModel?: string;
   ttsModel?: string;
   sttModel?: string;
+  /**
+   * video -> text. Unlike the generation models this one has a default
+   * (`fal-ai/video-understanding`), because it is the route that makes video
+   * input work at all and it is versioned by Fal, not by you. Override it — or
+   * set `FAL_VIDEO_UNDERSTANDING_MODEL` — to pin a different model, including
+   * `fal-ai/marlin`, whose response carries `text` instead of `output`.
+   */
+  videoUnderstandingModel?: string;
+  /**
+   * The full binding for video understanding: endpoint, headers, which field
+   * carries the prompt / the url / the detailed switch, and where the text lives
+   * in the response. Defaults are exactly `fal-ai/video-understanding`; a
+   * different model is configuration, not a code path.
+   */
+  videoUnderstanding?: Partial<VideoUnderstandingSpec>;
+  /** The same, for text-to-video, image-to-video and video-to-video. */
+  videoGeneration?: Partial<VideoGenerationSpec>;
   /** Default `https://queue.fal.run`. */
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -38,7 +61,106 @@ export interface FalOptions {
   blobs?: BlobStore;
 }
 
-const CAPABILITIES: MediaCapabilities = { image: true, video: true, transcribe: true, speech: true };
+/**
+ * How one video-understanding model is called, as data.
+ *
+ * "Any model, any modality" is a product requirement, and the only version of it
+ * that stays maintainable is **one executor plus declarative bindings**: the
+ * queue call (submit → poll → fetch) is written once, and each model is a spec.
+ * Adding a model is then a table entry, not a branch — `fal-ai/marlin` differs
+ * from `fal-ai/video-understanding` only in `model` and `textPath`.
+ */
+export interface VideoUnderstandingSpec {
+  /** Model id, or an absolute endpoint when `endpoint` is not set. */
+  model: string;
+  /** Request field that carries the question / caption instruction. */
+  promptField: string;
+  /** Request field that carries the clip's URL. Fal has no inline-bytes variant. */
+  videoUrlField: string;
+  /** Request field that turns on a detailed pass; absent means "never sent". */
+  detailedField: string | null;
+  /** Dotted path into the response body where the text lives. */
+  textPath: string;
+  /** Dotted path to a duration in seconds, when the model reports one. */
+  durationPath: string | null;
+  /** Constant fields merged into every body (model pins, format, language…). */
+  extraBody: Record<string, unknown>;
+  /** Extra headers for this call, merged over the adapter's. */
+  headers: Record<string, string>;
+  /** Absolute endpoint URL. Absent means `${baseUrl}/${model}`. */
+  endpoint?: string;
+}
+
+/** The same idea for generation: which field carries what, per shape. */
+export interface VideoGenerationSpec {
+  /** Request field that carries the prompt. */
+  promptField: string;
+  /** Request field that carries the reference clip (video-to-video). */
+  videoUrlField: string;
+  /** Request field that carries the reference still (image-to-video). */
+  imageUrlField: string;
+  /** Request field for the aspect ratio; absent means "never sent". */
+  aspectField: string | null;
+  /** Request field for the duration; absent means "never sent". */
+  durationField: string | null;
+  /** Fal takes `duration` as a string, e.g. "5". */
+  durationAs: "string" | "number";
+  /** Constant fields merged into every body. */
+  extraBody: Record<string, unknown>;
+  /** Extra headers for this call, merged over the adapter's. */
+  headers: Record<string, string>;
+  /** Absolute endpoint URL. Absent means `${baseUrl}/${videoModel}`. */
+  endpoint?: string;
+}
+
+/** The defaults are `fal-ai/video-understanding`, the shape this package ships. */
+export const DEFAULT_VIDEO_UNDERSTANDING_SPEC: VideoUnderstandingSpec = {
+  model: "fal-ai/video-understanding",
+  promptField: "prompt",
+  videoUrlField: "video_url",
+  detailedField: "detailed_analysis",
+  textPath: "output",
+  durationPath: null,
+  extraBody: {},
+  headers: {},
+};
+
+/** `fal-ai/marlin` answers `{scene, events[], text}`: same executor, `textPath: "text"`. */
+export const MARLIN_VIDEO_UNDERSTANDING_SPEC: VideoUnderstandingSpec = {
+  ...DEFAULT_VIDEO_UNDERSTANDING_SPEC,
+  model: "fal-ai/marlin",
+  textPath: "text",
+};
+
+/** The generation shape the shipped models (Kling / Wan / LTX-2) all document. */
+export const DEFAULT_VIDEO_GENERATION_SPEC: VideoGenerationSpec = {
+  promptField: "prompt",
+  videoUrlField: "video_url",
+  imageUrlField: "image_url",
+  aspectField: "aspect_ratio",
+  durationField: "duration",
+  durationAs: "string",
+  extraBody: {},
+  headers: {},
+};
+
+const CAPABILITIES: MediaCapabilities = {
+  image: true,
+  video: true,
+  videoUnderstanding: true,
+  transcribe: true,
+  speech: true,
+};
+
+/** A dotted path read, so a binding can name `data.text` as easily as `text`. */
+function readPath(value: unknown, path: string): unknown {
+  let current: unknown = value;
+  for (const key of path.split(".")) {
+    if (current === null || typeof current !== "object") return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
 
 function env(name: string): string | undefined {
   const value = process.env[name];
@@ -109,17 +231,27 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
   /** A URL is the provider's id; hashing it keeps the artifact id reproducible. */
   const idFor = (url: string): string => `att_${sha256Hex(url).slice(0, 12)}`;
 
-  const queue = async (model: string, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const submitted = await fetchImpl(`${baseUrl}/${model}`, {
+  /**
+   * The one executor: submit → poll → fetch, for whatever endpoint and headers a
+   * binding names. Nothing model-specific lives here.
+   */
+  const queue = async (
+    endpoint: string,
+    input: Record<string, unknown>,
+    extraHeaders: Record<string, string> = {},
+    label: string = endpoint,
+  ): Promise<Record<string, unknown>> => {
+    const callHeaders = { ...headers, ...extraHeaders };
+    const submitted = await fetchImpl(endpoint, {
       method: "POST",
-      headers,
+      headers: callHeaders,
       body: JSON.stringify(input),
     });
     if (!submitted.ok) {
       throw new HarnessError(
         "media_provider_error",
-        `fal: submit ${model} — HTTP ${String(submitted.status)} ${(await safeText(submitted)).slice(0, 300)}`,
-        { provider: "fal", model, status: submitted.status },
+        `fal: submit ${label} — HTTP ${String(submitted.status)} ${(await safeText(submitted)).slice(0, 300)}`,
+        { provider: "fal", model: label, status: submitted.status },
       );
     }
     const job = record(await submitted.json());
@@ -132,7 +264,7 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
     }
 
     for (let attempt = 0; attempt < pollAttempts; attempt += 1) {
-      const poll = await fetchImpl(statusUrl, { headers });
+      const poll = await fetchImpl(statusUrl, { headers: callHeaders });
       if (!poll.ok) {
         throw new HarnessError(
           "media_provider_error",
@@ -142,7 +274,7 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
       }
       const status = str(record(await poll.json())["status"]) ?? "";
       if (status === "COMPLETED") {
-        const result = await fetchImpl(responseUrl, { headers });
+        const result = await fetchImpl(responseUrl, { headers: callHeaders });
         if (!result.ok) {
           throw new HarnessError("media_provider_error", `fal: result — HTTP ${String(result.status)}`, {
             provider: "fal",
@@ -161,18 +293,42 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
     });
   };
 
+  /** A model id becomes a queue URL; an absolute endpoint passes through. */
+  const endpointOf = (spec: { model?: string; endpoint?: string }, fallbackModel: string): string =>
+    spec.endpoint ?? `${baseUrl}/${spec.model ?? fallbackModel}`;
+
+  /** The understanding binding for this instance: defaults, then options, then env. */
+  const understandingSpec = (): VideoUnderstandingSpec => {
+    const merged: VideoUnderstandingSpec = {
+      ...DEFAULT_VIDEO_UNDERSTANDING_SPEC,
+      ...options.videoUnderstanding,
+      extraBody: { ...DEFAULT_VIDEO_UNDERSTANDING_SPEC.extraBody, ...options.videoUnderstanding?.extraBody },
+      headers: { ...DEFAULT_VIDEO_UNDERSTANDING_SPEC.headers, ...options.videoUnderstanding?.headers },
+    };
+    const chosen = options.videoUnderstandingModel ?? env("FAL_VIDEO_UNDERSTANDING_MODEL");
+    return chosen === undefined ? merged : { ...merged, model: chosen };
+  };
+
+  /** The generation binding for this instance: defaults, then options. */
+  const generationSpec = (): VideoGenerationSpec => ({
+    ...DEFAULT_VIDEO_GENERATION_SPEC,
+    ...options.videoGeneration,
+    extraBody: { ...DEFAULT_VIDEO_GENERATION_SPEC.extraBody, ...options.videoGeneration?.extraBody },
+    headers: { ...DEFAULT_VIDEO_GENERATION_SPEC.headers, ...options.videoGeneration?.headers },
+  });
+
   return {
     name: "fal",
     capabilities: CAPABILITIES,
 
     async generateImage(req): Promise<MediaResult> {
       const model = modelFor("image", options.imageModel);
-      const output = await queue(model, {
+      const output = await queue(endpointOf({}, model), {
         prompt: req.prompt,
         ...(req.negativePrompt === undefined ? {} : { negative_prompt: req.negativePrompt }),
         ...(req.width === undefined ? {} : { image_size: { width: req.width, height: req.height ?? req.width } }),
         ...(req.seed === undefined ? {} : { seed: req.seed }),
-      });
+      }, {}, model);
       const url = outputUrl(output, ["images", "image"]);
       if (url === undefined) {
         throw new HarnessError("media_provider_error", "fal: image response had no url", { provider: "fal", model });
@@ -198,13 +354,34 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
 
     async generateVideo(req): Promise<MediaResult> {
       const model = modelFor("video", options.videoModel);
+      const spec = generationSpec();
       const seconds = req.durationSec ?? 5;
-      const output = await queue(model, {
-        prompt: req.prompt,
-        ...(req.aspect === undefined ? {} : { aspect_ratio: req.aspect }),
-        duration: String(seconds),
-        ...(req.reference?.url === undefined ? {} : { image_url: req.reference.url }),
-      });
+      const reference = req.reference;
+      // Fal's video-to-video endpoints (Kling / Wan / LTX-2) take exactly the
+      // prompt and the reference url: no aspect, no duration, no image_url. An
+      // image reference is the image-to-video shape instead (docs/MEDIA.md §6).
+      // Which field is which comes from the spec, so a model with different names
+      // is a table entry.
+      const videoToVideo = reference !== undefined && reference.modality === "video";
+      if (videoToVideo && reference.url === undefined) {
+        throw new HarnessError(
+          "media_invalid",
+          `fal video-to-video needs a reachable reference: video '${reference.id}' has no url. Fal takes the clip's url, not inline bytes — serve the clip and set \`url\` on the attachment.`,
+          { id: reference.id, modality: reference.modality },
+        );
+      }
+      const body: Record<string, unknown> = { [spec.promptField]: req.prompt };
+      if (videoToVideo) {
+        body[spec.videoUrlField] = reference.url;
+      } else {
+        if (spec.aspectField !== null && req.aspect !== undefined) body[spec.aspectField] = req.aspect;
+        if (spec.durationField !== null) {
+          body[spec.durationField] = spec.durationAs === "number" ? seconds : String(seconds);
+        }
+        if (spec.imageUrlField !== "" && reference?.url !== undefined) body[spec.imageUrlField] = reference.url;
+      }
+      Object.assign(body, spec.extraBody);
+      const output = await queue(endpointOf(spec, model), body, spec.headers, model);
       const url = outputUrl(output, ["video", "videos"]);
       if (url === undefined) {
         throw new HarnessError("media_provider_error", "fal: video response had no url", { provider: "fal", model });
@@ -221,7 +398,51 @@ export function falMediaProvider(options: FalOptions): MediaProvider {
         model,
         costMicroUsd: Math.round(seconds * pricing.videoMicroUsdPerSecond),
         prompt: req.prompt,
+        mode: videoToVideo ? "video-to-video" : reference === undefined ? "text-to-video" : "image-to-video",
       };
+    },
+
+    /**
+     * video -> text, through the queue like every other Fal call.
+     *
+     * The request is built from the binding, not from literals: `video_url` and
+     * `prompt` by default (`{video_url, prompt, detailed_analysis?}` — exactly the
+     * body `fal-ai/video-understanding` documents), and the answer is read from
+     * `textPath` — `output` there, `text` for `fal-ai/marlin`, which also returns
+     * `scene` and `events` that this adapter does not package further.
+     *
+     * **Fal needs a reachable URL.** No model here has an inline-bytes variant, so
+     * a missing `url` is `media_invalid` here, before the first fetch and before
+     * any spend — a deployment fact, not something to discover at 2am.
+     */
+    async understandVideo(req): Promise<Transcription> {
+      const spec = understandingSpec();
+      const url = req.attachment.url;
+      if (url === undefined || url.trim() === "") {
+        throw new HarnessError(
+          "media_invalid",
+          `fal video understanding needs a reachable URL: attachment '${req.attachment.id}' has no url. Fal takes \`${spec.videoUrlField}\`, not inline bytes — upload the clip (POST /v1/attachments, or the runtime's blob store) and set \`url\` before the run.`,
+          { id: req.attachment.id, provider: "fal" },
+        );
+      }
+      const body: Record<string, unknown> = { [spec.videoUrlField]: url, [spec.promptField]: req.prompt };
+      if (spec.detailedField !== null && req.detailed === true) body[spec.detailedField] = true;
+      Object.assign(body, spec.extraBody);
+
+      const output = await queue(endpointOf(spec, spec.model), body, spec.headers, spec.model);
+      const text = str(readPath(output, spec.textPath));
+      if (text === undefined) {
+        throw new HarnessError(
+          "media_provider_error",
+          `fal: '${spec.model}' returned no text at \`${spec.textPath}\`; check the binding (docs/MEDIA.md §12) — a different model means a different response path`,
+          { provider: "fal", model: spec.model },
+        );
+      }
+      // Fal does not always echo a duration; the attachment's own metadata is
+      // advisory (§12 note 2) and the caller falls back to 5 s.
+      const reported = spec.durationPath === null ? undefined : num(readPath(output, spec.durationPath));
+      const durationMs = req.attachment.duration_ms ?? Math.round((reported ?? 0) * 1000);
+      return { text, durationMs };
     },
 
     async transcribe(req: { attachment: Attachment }) {

@@ -40,7 +40,15 @@ export {
   type MockMediaProvider,
   type MockMediaOptions,
 } from "./media/mock.ts";
-export { falMediaProvider, type FalOptions } from "./media/fal.ts";
+export {
+  falMediaProvider,
+  DEFAULT_VIDEO_GENERATION_SPEC,
+  DEFAULT_VIDEO_UNDERSTANDING_SPEC,
+  MARLIN_VIDEO_UNDERSTANDING_SPEC,
+  type FalOptions,
+  type VideoGenerationSpec,
+  type VideoUnderstandingSpec,
+} from "./media/fal.ts";
 export {
   memoryBlobStore,
   directoryBlobStore,
@@ -49,6 +57,7 @@ export {
 } from "./media/blobs.ts";
 export {
   MEDIA_TOOLS,
+  VIDEO_DESCRIBE,
   artifactId,
   isMediaTool,
   mediaProvenance,
@@ -67,6 +76,7 @@ export {
   imageSize,
   mimeFromExtension,
   mimeFromMagic,
+  mp4DurationMs,
   validateAttachments,
 } from "./media/attachments.ts";
 export {
@@ -75,6 +85,7 @@ export {
   speechCostMicroUsd,
   transcriptionCostMicroUsd,
   videoCostMicroUsd,
+  videoUnderstandingCostMicroUsd,
   type MediaPricing,
 } from "./media/pricing.ts";
 export { encodePng, crc32 } from "./media/png.ts";

@@ -21,16 +21,27 @@ import { HarnessError, isHarnessError } from "./errors.ts";
 import { bench, formatBenchReport } from "./eval/bench.ts";
 import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
-import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic } from "./media/attachments.ts";
+import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic, mp4DurationMs } from "./media/attachments.ts";
 import { directoryBlobStore, memoryBlobStore } from "./media/blobs.ts";
 import { falMediaProvider } from "./media/fal.ts";
 import { mockMediaProvider } from "./media/mock.ts";
+import { VIDEO_DESCRIBE } from "./media/tools.ts";
 import { MOCK_MEDIA, mockProvider } from "./providers/mock.ts";
 import { ANTHROPIC_MEDIA, anthropicProvider } from "./providers/anthropic.ts";
 import { OPENAI_MEDIA, openAICompatibleProvider } from "./providers/openai.ts";
 import { memoryStore } from "./store/memory.ts";
 import { sqliteStore } from "./store/sqlite.ts";
-import type { Attachment, Event, MediaProvider, Modality, Provider, RunInput, Shape, Tool } from "./types.ts";
+import type {
+  Attachment,
+  Event,
+  MediaCapabilities,
+  MediaProvider,
+  Modality,
+  Provider,
+  RunInput,
+  Shape,
+  Tool,
+} from "./types.ts";
 import { sha256Hex } from "./util/canonical.ts";
 
 const VERSION = "0.1.0";
@@ -63,7 +74,10 @@ Options
   --playbook <name>       append a playbook to the tail (repeatable)
   --image <path>          attach an image (repeatable); tail block, never the prefix
   --audio <path>          attach an audio file (repeatable)
-  --video <path>          attach a clip (repeatable; needs a frameExtractor)
+  --video <path>          attach a clip (repeatable); described by the media provider,
+                          or turned into frames by a frameExtractor hook
+  --no-video-in           treat the text provider as video-blind, so --video goes
+                          through the media provider (docs/MEDIA.md §5 route two)
   --media <name>          media provider: mock | fal | none (default mock)
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
@@ -83,6 +97,7 @@ Environment
   LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
   LEFTSPIN_API / LEFTSPIN_SECRET_KEY  (push)
   FAL_KEY / FAL_IMAGE_MODEL / FAL_VIDEO_MODEL / FAL_TTS_MODEL / FAL_STT_MODEL  (--media fal)
+  FAL_VIDEO_UNDERSTANDING_MODEL  (--media fal; default fal-ai/video-understanding)
   LEFTSPIN_MEDIA  (mock | fal | none)
   A .env file in the working directory is read if present.
 
@@ -90,6 +105,7 @@ Examples
   leftspin init && leftspin run "find me a flight to Lisbon"
   OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
   leftspin run "what is on this receipt?" --image ./receipt.png
+  leftspin run "what happens in this clip?" --video ./clip.mp4 --no-video-in --media mock
   leftspin run "generate an image of a cat" --media mock
   leftspin eval && leftspin bench
   leftspin push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
@@ -295,13 +311,21 @@ async function resolveAll(args: Args): Promise<Resolved> {
   const { provider, name, note } = makeProvider(args);
   const model = flag(args, "model") ?? env("LEFTSPIN_MODEL");
   const { media, name: mediaName } = makeMedia(args);
+  // `--no-video-in` lets a local demo take route two (docs/MEDIA.md §5) with a
+  // text provider that declares video (the mock). It changes nothing about how the
+  // harness resolves a clip; it just tells the CLI to pretend the provider is
+  // video-blind, so the media provider has to describe it.
+  const textProvider: Provider =
+    args.flags.has("no-video-in") && provider.media !== undefined
+      ? { ...provider, media: { ...provider.media, video: false } }
+      : provider;
   // Bytes live next to the journal, one file per id, so a resumed run can replay
   // an artifact instead of paying for it twice.
   const blobs = journalPath === ":memory:" ? memoryBlobStore() : directoryBlobStore(join(dirname(resolve(journalPath)), "blobs"));
   return {
     contextDir,
     journalPath,
-    provider,
+    provider: textProvider,
     providerName: name,
     note,
     ...(model === undefined ? {} : { model }),
@@ -444,6 +468,10 @@ async function attachmentsFromFlags(args: Args): Promise<Attachment[]> {
         );
       }
       const size = modality === "image" ? imageSize(bytes) : undefined;
+      // A clip's duration is what §8 bills per second, so it is read from the
+      // header when the format allows it; otherwise the harness bills the 5 s
+      // fallback, which is conservative rather than free.
+      const durationMs = modality === "video" ? mp4DurationMs(bytes) : undefined;
       out.push({
         // Content-addressed: the same file twice is the same attachment.
         id: `att_${sha256Hex(bytes).slice(0, 12)}`,
@@ -452,6 +480,7 @@ async function attachmentsFromFlags(args: Args): Promise<Attachment[]> {
         name: basename(absolute),
         bytes: bytes.length,
         ...(size === undefined ? {} : { width: size.width, height: size.height }),
+        ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
       });
     }
   }
@@ -603,6 +632,14 @@ async function cmdRun(args: Args): Promise<number> {
     if (event.t === "tool.result") process.stdout.write(`[result] ${event.ok ? "ok" : `error: ${String(event.error)}`}\n`);
     if (event.t === "media.generated") {
       const d = event.data;
+      // Understanding a clip produces text, not an artifact: printing it as one
+      // would claim bytes that were never written.
+      if (d.tool === VIDEO_DESCRIBE) {
+        process.stdout.write(
+          `[video] ${d.id} described · ${d.provider}/${d.model} · $${(d.costMicroUsd / 1_000_000).toFixed(6)}\n`,
+        );
+        return;
+      }
       process.stdout.write(
         `[artifact] ${d.id} ${d.modality} (${d.mime}) · ${d.provider}/${d.model} · $${(d.costMicroUsd / 1_000_000).toFixed(6)}${d.tool === undefined ? "" : ` · ${d.tool}`}\n`,
       );
@@ -796,10 +833,13 @@ function inputCapabilityLine(provider: Provider): string {
   return `${native.join(" ")} in${closed.length === 0 ? "" : ` · ${closed.join(" ")} fails closed`}`;
 }
 
-function mediaCapabilityLine(name: string, capabilities: { image: boolean; video: boolean; transcribe: boolean; speech: boolean } | undefined): string {
+function mediaCapabilityLine(name: string, capabilities: MediaCapabilities | undefined): string {
   if (capabilities === undefined) return `${name}: none configured`;
   const ops = (["image", "video", "transcribe", "speech"] as const).filter((op) => capabilities[op]);
-  return `${name}: ${ops.length === 0 ? "no operations" : ops.join(" ")}`;
+  // `understand` is the route that makes video input work (§5 route two), so it
+  // is listed with the operations it is priced beside.
+  const extra = capabilities.videoUnderstanding ? " understand-video" : "";
+  return `${name}: ${ops.length === 0 ? "no operations" : ops.join(" ")}${extra}`;
 }
 
 async function cmdDescribe(args: Args): Promise<number> {

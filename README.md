@@ -234,6 +234,73 @@ A text-only provider still gets that block, which is the point: it can reason ab
 existence and shape even when it cannot see the pixels — and a resumed or replayed run shows the same
 thing.
 
+### Video in: three routes
+
+No chat provider in scope accepts a clip, so a video attachment is resolved in a fixed order, and the
+order is a test (`test/video.test.ts`):
+
+1. **`frameExtractor`**, if you supplied one — your pipeline turns the clip into image attachments. The
+   frames go as images and the clip keeps its own tail block.
+2. **`mediaProvider.understandVideo`**, when the media provider declares `videoUnderstanding` — one
+   journaled call returns a description, which lands under the clip as a `# Video:` block.
+3. **fail closed** — `media_unsupported`, naming both routes in the message.
+
+```bash
+leftspin run "what happens in this clip" --video ./clip.mp4 --no-video-in --media mock
+```
+
+```
+note: mock provider: no API key found, replies are canned
+[video] att_78d35e8632ae described · mock/video-understanding · $0.006000
+
+[tool] search {"query":"what happens in this clip"}
+[result] ok
+Based on the tool result: {"query":"what happens in this clip","results":[{"title":"Example result for \"what happens in this clip\"","price_eur":89}]}
+
+run 78aed58d → ok
+  ttft 0ms · 2 step(s) · in 333 tok (182 cached, 55% hit) · out 38
+  cost $0.006059 (llm $0.000059 + media $0.006000) · prefix 2f20ac778676
+```
+
+That clip is 3 s, so the understanding costs 3 × 2,000 µ$ — §8's per-second unit, read from the file's
+own `mvhd` header (a clip with no readable duration bills the 5 s fallback). The tail the model sees:
+
+```
+# Request
+
+what happens in this clip
+
+# Attachment: clip.mp4
+
+{"bytes":12197,"duration_ms":3000,"id":"att_78d35e8632ae","mime":"video/mp4","modality":"video"}
+
+# Video: clip.mp4
+
+clip.mp4 is a short clip with no audio track, described without decoding it. It is 3.0 s of video/mp4.
+```
+
+The prefix is `2f20ac778676` with the clip and without it: understanding adds tail, never prefix. The
+call is journaled (`video.describe`, step `-1` — it is not a model step), so a resumed run replays the
+description instead of buying it twice; `test/video.test.ts` kills a child process between the two writes
+and proves the count stays at one.
+
+`--no-video-in` exists because the *mock* text provider declares video (it reads the metadata block), so
+route two would never run locally. With a real provider — OpenAI or Anthropic, neither of which takes a
+clip — the description is the only way the model sees the footage, and no flag is needed.
+
+```ts
+const harness = await createHarness({
+  context: "./leftspin",
+  provider: anthropicProvider({ apiKey }),
+  media: falMediaProvider({ apiKey: falKey }),   // fal-ai/video-understanding by default
+});
+```
+
+Fal takes `video_url`, not bytes, so the clip must carry a `url` the service can fetch; without one the
+call is `media_invalid` before any spend, naming the field. Which model, endpoint, field names and
+response path are all a binding (`VideoUnderstandingSpec`) — `fal-ai/marlin` is
+`{ ...DEFAULT, model: "fal-ai/marlin", textPath: "text" }`, not a second code path.
+
 ### Generate, transcribe, speak
 
 Binary *out* is a side effect: it costs money and cannot be undone. So it runs inside a journaled step
@@ -284,8 +351,9 @@ total; `llmCostUsd` and `mediaCostUsd` say where it came from, and the budget ce
 | `mock` | sees name + metadata | sees name + metadata | sees name + metadata |
 
 "Fails closed" is `HarnessError("media_unsupported")`, raised **before** the request and naming the
-modality and the provider — never a silent downgrade to a text-only prompt. Video additionally needs a
-hook, because no text provider in scope accepts a clip and nothing here bundles ffmpeg:
+modality and the provider — never a silent downgrade to a text-only prompt. For a clip those three "fails
+closed" cells are the *chat* part only: the clip still reaches the model as text through
+`videoUnderstanding` ([above](#video-in-three-routes)), one journaled call, or as frames through a hook:
 
 ```ts
 const harness = await createHarness({
@@ -295,8 +363,9 @@ const harness = await createHarness({
 });
 ```
 
-With no hook, a video attachment is `media_unsupported` with a message that names the option. With one,
-the frames are sent as images and the clip itself stays in the tail.
+With neither a hook nor an understanding provider, a video attachment is `media_unsupported` and the
+message names both routes. With a hook, the frames are sent as images and the clip itself stays in the
+tail.
 
 The mock provider needs no key and no network, and its output is a **real file**: a decodable PNG, a
 valid RIFF/WAVE, a playable two-frame GIF89a. `test/media.test.ts` decodes all three with code written
@@ -390,11 +459,12 @@ Not a limitation to discover later — the list is the design.
   user turn, and the lever is caching, not compaction.
 - **Push to a device.** Delivered by the app or the runtime, never by a library in the request path.
 - **Transcode or extract frames.** No ffmpeg, no image library. Video in is a hook you supply
-  (`frameExtractor`) or a typed error; the mock's "video" output is a two-frame GIF, which is an
-  animation, not a codec.
+  (`frameExtractor`), a description from a configured media provider, or a typed error; the mock's
+  "video" output is a two-frame GIF, which is an animation, not a codec.
 - **Verify Fal in CI.** The queue adapter is written against Fal's documented `submit → poll → fetch`
-  contract and is never exercised by the suite. `bench --live`-style verification of a media provider is
-  a manual step, and this README does not claim one.
+  contract. No test opens a socket to Fal: `test/video.test.ts` drives it through a fake `fetch` to assert
+  the request bodies and the pre-fetch guards, which proves this package's half and not the service's. A
+  live verification is a manual step, and this README does not claim one.
 - **Keep media durable.** The harness writes attachment bytes only where you point it (`blobs`); the
   journal stores ids and metadata. Cross-machine media storage is the runtime's blob store.
 

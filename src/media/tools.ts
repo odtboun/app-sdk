@@ -29,8 +29,21 @@ export const MEDIA_TOOLS = ["generate_image", "generate_video", "transcribe", "s
 
 export type MediaToolName = (typeof MEDIA_TOOLS)[number];
 
-export function isMediaTool(name: string | undefined): name is MediaToolName {
-  return name !== undefined && (MEDIA_TOOLS as readonly string[]).includes(name);
+/**
+ * The harness's own video-understanding step (docs/MEDIA.md §5, route two).
+ *
+ * It is **not** a declared tool: the model never calls it, the harness does, once
+ * per video attachment. But its result is journaled like a tool result and it
+ * costs money like one, so it goes through the same provenance path — which is
+ * what makes a resumed run replay the description instead of buying it again.
+ */
+export const VIDEO_DESCRIBE = "video.describe";
+
+/** Results that carry media cost, whether a model or the harness produced them. */
+const PROVENANCE_TOOLS: readonly string[] = [...MEDIA_TOOLS, VIDEO_DESCRIBE];
+
+export function isMediaTool(name: string | undefined): name is MediaToolName | typeof VIDEO_DESCRIBE {
+  return name !== undefined && PROVENANCE_TOOLS.includes(name);
 }
 
 export interface MediaToolOptions {
@@ -226,7 +239,8 @@ export function mediaToolHandlers(options: MediaToolOptions): Tool[] {
     },
     {
       name: "generate_video",
-      description: "Generate a short silent clip from a text prompt. Returns an attachment.",
+      description:
+        "Generate a short silent clip from a text prompt. Pass reference_id to animate an image or edit a video. Returns an attachment.",
       mode: "reconcilable",
       schema: {
         type: "object",
@@ -234,7 +248,11 @@ export function mediaToolHandlers(options: MediaToolOptions): Tool[] {
           prompt: { type: "string", minLength: 1, description: "what happens in the clip" },
           duration_sec: { type: "number", minimum: 1, maximum: 10, description: "seconds of footage" },
           aspect: { type: "string", enum: ["16:9", "9:16", "1:1"], description: "frame shape" },
-          reference_id: { type: "string", description: "id of an image attachment in this run to animate" },
+          reference_id: {
+            type: "string",
+            description:
+              "id of an image attachment to animate (image-to-video) or a video attachment to edit (video-to-video)",
+          },
         },
         required: ["prompt"],
         additionalProperties: false,
@@ -244,11 +262,21 @@ export function mediaToolHandlers(options: MediaToolOptions): Tool[] {
       },
       async run(args, ctx) {
         const input = args as { prompt: string; duration_sec?: number; aspect?: "16:9" | "9:16" | "1:1"; reference_id?: string };
+        const reference = input.reference_id === undefined ? undefined : attachmentById(ctx, input.reference_id);
+        if (reference !== undefined && reference.modality === "audio") {
+          // Image-to-video and video-to-video are the two shapes that exist
+          // (docs/MEDIA.md §6); an audio reference is a mistake, not a fallback.
+          throw new HarnessError(
+            "media_invalid",
+            `reference '${reference.id}' is ${reference.modality} input; generate_video animates an image or edits a video`,
+            { id: reference.id, modality: reference.modality },
+          );
+        }
         const result = await provider.generateVideo({
           prompt: input.prompt,
           ...(input.duration_sec === undefined ? {} : { durationSec: input.duration_sec }),
           ...(input.aspect === undefined ? {} : { aspect: input.aspect }),
-          ...(input.reference_id === undefined ? {} : { reference: attachmentById(ctx, input.reference_id) }),
+          ...(reference === undefined ? {} : { reference }),
         });
         const id = artifactId(ctx.idempotencyKey);
         const artifact: MediaResult = { ...result, id };

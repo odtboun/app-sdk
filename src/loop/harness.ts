@@ -4,7 +4,8 @@ import { loadAppContext } from "../context/appcontext.ts";
 import { buildCachePlan } from "../context/packager.ts";
 import { HarnessError, isHarnessError } from "../errors.ts";
 import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
-import { mediaProvenance, mediaToolHandlers } from "../media/tools.ts";
+import { DEFAULT_MEDIA_PRICING, videoUnderstandingCostMicroUsd, type MediaPricing } from "../media/pricing.ts";
+import { VIDEO_DESCRIBE, mediaProvenance, mediaToolHandlers } from "../media/tools.ts";
 import { memoryStore } from "../store/memory.ts";
 import type {
   AppContext,
@@ -25,6 +26,7 @@ import type {
   MediaResult,
   RunInput,
   RunMetrics,
+  RunRecord,
   RunResult,
   RunStatus,
   StepRecord,
@@ -33,7 +35,7 @@ import type {
   ToolResultRecord,
   ToolSchema,
 } from "../types.ts";
-import { estimateTokens, hashValue, sha256Hex } from "../util/canonical.ts";
+import { estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
 import {
   LOAD_TOOL,
@@ -85,6 +87,28 @@ export interface RunOptions {
   onEvent?: (event: Event) => void;
 }
 
+/**
+ * Where the `video.describe` step is journaled.
+ *
+ * **Negative on purpose.** It is not a model step: no provider call, no tokens,
+ * no place in the conversation. Writing it at step 0 would make resume attach a
+ * `video.describe` tool call to the assistant message of the model's first step,
+ * and the model would see a tool it never called. A step number no model step can
+ * take keeps it in the journal (where exactly-once lives) and out of the prompt
+ * (where it would be noise). Documented in docs/MEDIA.md §12.
+ */
+const VIDEO_DESCRIBE_STEP = -1;
+
+/** What `understandVideo` is asked. Fixed, so the description is reproducible. */
+const VIDEO_DESCRIBE_PROMPT =
+  "Describe this video for a model that cannot see it, in at most three sentences: what happens, in order, and anything a user would act on.";
+
+/** §8's billing unit needs seconds; a clip with no `duration_ms` bills as 5 s. */
+const DEFAULT_VIDEO_MS = 5_000;
+
+/** A description is tail text on every step, so it is bounded. */
+const MAX_DESCRIPTION_CHARS = 4_000;
+
 export async function createHarness(options: HarnessOptions): Promise<Harness> {
   const ctx = typeof options.context === "string" ? await loadAppContext(options.context) : options.context;
   return new AppHarness(ctx, options);
@@ -106,12 +130,15 @@ export class AppHarness implements Harness {
   private readonly blobs: BlobStore | undefined;
   private readonly frameExtractor: FrameExtractor | undefined;
   private readonly mediaLimits: MediaLimits;
+  /** §8's table. Media cost is computed here, not guessed per provider. */
+  private readonly mediaPricing: MediaPricing;
 
   constructor(context: AppContext, options: HarnessOptions) {
     this.media = options.media;
     this.blobs = options.blobs;
     this.frameExtractor = options.frameExtractor;
     this.mediaLimits = { ...DEFAULT_MEDIA_LIMITS, ...options.mediaLimits };
+    this.mediaPricing = options.mediaPricing ?? DEFAULT_MEDIA_PRICING;
 
     // Media tools are handlers only; their declarations are `tools/*.yaml` like
     // every other tool. So we register the four for the names the context
@@ -126,6 +153,7 @@ export class AppHarness implements Harness {
         ? []
         : mediaToolHandlers({
             provider: options.media,
+            pricing: this.mediaPricing,
             ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
           }).filter((tool) => declaresAll || declared.has(tool.name));
 
@@ -167,15 +195,19 @@ export class AppHarness implements Harness {
   async run(input: RunInput, opts: RunOptions = {}): Promise<RunResult> {
     const signal = opts.signal ?? new AbortController().signal;
     const limits = effectiveLimits(this.limits, input.budget);
-    const plan = buildCachePlan(this.context, input, { maxUserBlockChars: limits.maxUserBlockChars });
+    let plan = buildCachePlan(this.context, input, { maxUserBlockChars: limits.maxUserBlockChars });
     const runId = input.runId ?? randomUUID();
     // The boundary check (docs/MEDIA.md §7). A bad mime, too many attachments or
     // an oversized one fails here, before the run exists and before any spend.
     const attachments = input.attachments ?? [];
     validateAttachments(attachments, this.mediaLimits);
-    // Video is converted to frames once per run, not once per step, so a resumed
-    // run and a multi-step run see the same attachments.
-    const effectiveAttachments = await this.effectiveAttachments(attachments);
+    // Route selection for video (§5) happens here too, and deliberately before
+    // the run row exists: a clip nobody can resolve is a startup error, not a
+    // half-born run that a later resume would try to finish. Videos the media
+    // provider will describe come back in `describe`; the journaled call itself
+    // happens after `run.start`, so its event lands inside the run.
+    const resolved = await this.resolveAttachments(attachments);
+    const effectiveAttachments = resolved.attachments;
     const events: Event[] = [];
     const pending: Event[] = [];
     const emit = (event: Event): void => {
@@ -371,6 +403,26 @@ export class AppHarness implements Harness {
         appPrefixHash: plan.appPrefix.hash,
         userBlockHash: plan.userBlock?.hash ?? null,
       });
+    }
+
+    // ---- video in, route two (docs/MEDIA.md §5) --------------------------
+    if (resolved.describe.length > 0) {
+      try {
+        const notes = await this.describeVideos(resolved.describe, { runId, prior, totals, emit });
+        // The description reaches the tail only: same system bytes, same tool
+        // schemas, so `appPrefix.hash` is unchanged. Rebuilding the plan is how it
+        // gets into the request that is about to be sent.
+        plan = buildCachePlan(this.context, input, {
+          maxUserBlockChars: limits.maxUserBlockChars,
+          attachmentNotes: notes,
+        });
+      } catch (e) {
+        // A media provider that failed is the run failing, not a stack trace out
+        // of `run()`: one `run.end`, status error, and the reason is the code.
+        const failure = abortOrHarnessError(e, signal);
+        await finish(failure.code === "aborted" ? "aborted" : "error", failure.code);
+        return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
+      }
     }
 
     // ---- the loop --------------------------------------------------------
@@ -750,51 +802,181 @@ export class AppHarness implements Harness {
   // -------------------------------------------------------------------------
 
   /**
-   * Video in, honestly (docs/MEDIA.md §5). No text provider in scope accepts a
-   * clip, so it is either converted by the caller's `frameExtractor` into image
-   * attachments, or it fails closed with a message that names the hook. The
-   * video reference stays in the tail either way, and nothing is transcoded here.
+   * Video in, in the order docs/MEDIA.md §5 fixes (and it is a test, not a
+   * comment):
+   *
+   *   1. `frameExtractor` — the caller's hook, into image attachments.
+   *   2. `mediaProvider.understandVideo` — one journaled call, returning text.
+   *   3. fail closed: `media_unsupported`, naming both routes.
+   *
+   * A text provider that *declares* video (the mock, which sees name + metadata)
+   * needs no conversion at all, so it is kept as-is rather than paying for a
+   * description of something it can already read. Nothing is transcoded here, and
+   * the video reference stays in the tail whichever route runs.
    */
-  private async effectiveAttachments(attachments: Attachment[]): Promise<Attachment[]> {
-    if (attachments.length === 0) return [];
+  private async resolveAttachments(
+    attachments: Attachment[],
+  ): Promise<{ attachments: Attachment[]; describe: Attachment[] }> {
+    if (attachments.length === 0) return { attachments: [], describe: [] };
 
     const out: Attachment[] = [];
+    const describe: Attachment[] = [];
     for (const attachment of attachments) {
-      const acceptedByProvider = this.provider.media?.[attachment.modality] === true;
-      if (attachment.modality !== "video" || acceptedByProvider) {
+      if (attachment.modality !== "video" || this.provider.media?.["video"] === true) {
         out.push(attachment);
         continue;
       }
-      if (this.frameExtractor === undefined) {
-        throw new HarnessError(
-          "media_unsupported",
-          `video input '${attachment.id}' is not supported by ${this.provider.name} and no frameExtractor is configured. Pass \`frameExtractor: (attachment) => Promise<Attachment[]>\` to turn the clip into image attachments — this package bundles no ffmpeg and will not transcode.`,
-          { provider: this.provider.name, modality: "video", id: attachment.id },
-        );
-      }
-      const frames = await this.frameExtractor(attachment);
-      if (frames.length === 0) {
-        throw new HarnessError(
-          "media_invalid",
-          `frameExtractor returned no frames for video '${attachment.id}'; a clip with no frames cannot be sent to ${this.provider.name}`,
-          { id: attachment.id },
-        );
-      }
-      // Frames are a provider-native expansion of the clip, so the per-run count
-      // limit does not apply to them; their mime types and sizes still must be.
-      validateAttachments(frames, { ...this.mediaLimits, maxAttachments: frames.length });
-      for (const frame of frames) {
-        if (frame.modality !== "image") {
+      // Route 1: the hook. Cheapest, keeps the provider in the text path, and the
+      // caller's pipeline owns decoding — so it wins whenever it is configured.
+      if (this.frameExtractor !== undefined) {
+        const frames = await this.frameExtractor(attachment);
+        if (frames.length === 0) {
           throw new HarnessError(
             "media_invalid",
-            `frameExtractor produced a ${frame.modality} attachment ('${frame.id}'); frames must be images`,
-            { id: frame.id, modality: frame.modality },
+            `frameExtractor returned no frames for video '${attachment.id}'; a clip with no frames cannot be sent to ${this.provider.name}`,
+            { id: attachment.id },
           );
         }
-        out.push(frame);
+        // Frames are a provider-native expansion of the clip, so the per-run count
+        // limit does not apply to them; their mime types and sizes still must be.
+        validateAttachments(frames, { ...this.mediaLimits, maxAttachments: frames.length });
+        for (const frame of frames) {
+          if (frame.modality !== "image") {
+            throw new HarnessError(
+              "media_invalid",
+              `frameExtractor produced a ${frame.modality} attachment ('${frame.id}'); frames must be images`,
+              { id: frame.id, modality: frame.modality },
+            );
+          }
+          out.push(frame);
+        }
+        continue;
       }
+      // Route 2: the media provider describes it. Collected here, called after
+      // `run.start` so the call and its cost are inside the run.
+      if (this.media?.capabilities.videoUnderstanding === true) {
+        describe.push(attachment);
+        continue;
+      }
+      // Route 3: fail closed, before the run exists, naming both ways out.
+      throw new HarnessError(
+        "media_unsupported",
+        `video input '${attachment.id}' cannot be resolved: ${this.provider.name} does not accept video, no \`frameExtractor\` is configured (no ffmpeg is bundled and nothing here will transcode), and ${
+          this.media === undefined
+            ? "no media provider is configured, so nothing can describe the clip"
+            : `the media provider '${this.media.name}' declares videoUnderstanding: false`
+        }. Pass \`frameExtractor: (attachment) => Promise<Attachment[]>\` to turn the clip into images, or configure a media provider with \`capabilities.videoUnderstanding\` (falMediaProvider, model fal-ai/video-understanding: $0.01 per 5 s) so one journaled call returns a description.`,
+        { provider: this.provider.name, modality: "video", id: attachment.id },
+      );
     }
-    return out;
+    return { attachments: out, describe };
+  }
+
+  /**
+   * One journaled `video.describe` per clip, replayed from the journal on resume.
+   *
+   * The record is an intent, then the provider call, then a result — the same
+   * ordering every other side effect gets — and the result is shaped like a media
+   * tool result (`media` + `provider` + `model` + `costMicroUsd`) so the existing
+   * provenance path counts its cost and emits its `media.generated` event, on a
+   * fresh run and on a resume, from one place.
+   */
+  private async describeVideos(
+    videos: Attachment[],
+    at: {
+      runId: string;
+      prior: RunRecord | null;
+      totals: { mediaCostMicro: number };
+      emit: (event: Event) => void;
+    },
+  ): Promise<Record<string, string>> {
+    const media = this.media;
+    if (media === undefined) {
+      throw new HarnessError("config_invalid", "video.describe was selected without a media provider");
+    }
+
+    const notes: Record<string, string> = {};
+    for (const attachment of videos) {
+      const args = { attachment: attachment.id };
+      const key = idempotencyKey(at.runId, VIDEO_DESCRIBE_STEP, VIDEO_DESCRIBE, args);
+      const callId = `describe_${key.slice(0, 8)}`;
+
+      // A resumed run replays the description it already paid for. Checked before
+      // the intent is written, so a crash between the two writes re-calls at most
+      // once and is never recorded twice.
+      const recorded = at.prior?.results.find((r) => r.idempotencyKey === key && r.ok);
+      const replayed = recorded === undefined ? undefined : descriptionOf(recorded.output);
+      if (replayed !== undefined) {
+        notes[attachment.id] = replayed;
+        continue;
+      }
+
+      await this.store.putIntent({
+        runId: at.runId,
+        step: VIDEO_DESCRIBE_STEP,
+        callId,
+        tool: VIDEO_DESCRIBE,
+        args,
+        argsHash: hashValue(args),
+        idempotencyKey: key,
+        createdAt: this.now(),
+      });
+
+      const startedAt = this.now();
+      const understanding = await media.understandVideo({ attachment, prompt: VIDEO_DESCRIBE_PROMPT });
+      // §8 bills per second of video; a provider that cannot report one falls back
+      // to the attachment's own metadata, then to 5 s — never to "free".
+      const durationMs =
+        understanding.durationMs > 0 ? understanding.durationMs : (attachment.duration_ms ?? DEFAULT_VIDEO_MS);
+      const text = clampDescription(normalizeText(understanding.text));
+      if (text === "") {
+        throw new HarnessError(
+          "media_provider_error",
+          `${media.name} returned an empty description for video '${attachment.id}'; an empty note would look like a clip nobody understood`,
+          { provider: media.name, id: attachment.id },
+        );
+      }
+      const output = {
+        route: "media-provider",
+        text,
+        durationMs,
+        provider: media.name,
+        model: "video-understanding",
+        costMicroUsd: videoUnderstandingCostMicroUsd(durationMs, this.mediaPricing),
+        media: { id: attachment.id, modality: "video", mime: attachment.mime },
+      };
+
+      await this.store.putResult({
+        runId: at.runId,
+        step: VIDEO_DESCRIBE_STEP,
+        callId,
+        tool: VIDEO_DESCRIBE,
+        ok: true,
+        output,
+        idempotencyKey: key,
+        durationMs: this.now() - startedAt,
+        createdAt: this.now(),
+      });
+
+      const provenance = mediaProvenance(VIDEO_DESCRIBE, output);
+      if (provenance !== null) {
+        at.totals.mediaCostMicro += provenance.costMicroUsd;
+        at.emit({
+          t: "media.generated",
+          data: {
+            id: provenance.id,
+            modality: provenance.modality,
+            mime: provenance.mime,
+            provider: provenance.provider,
+            model: provenance.model,
+            costMicroUsd: provenance.costMicroUsd,
+            tool: provenance.tool,
+          },
+        });
+      }
+      notes[attachment.id] = text;
+    }
+    return notes;
   }
 
   private async buildRequest(
@@ -1025,6 +1207,22 @@ function abortOrHarnessError(e: unknown, signal: AbortSignal): HarnessError {
   if (signal.aborted) return new HarnessError("aborted", "run aborted");
   if (isHarnessError(e)) return e;
   return new HarnessError("provider_error", (e as Error).message ?? "provider failed", {}, { cause: e });
+}
+
+/** The description inside a journaled `video.describe` result. */
+function descriptionOf(output: unknown): string | undefined {
+  if (output === null || typeof output !== "object") return undefined;
+  const text = (output as { text?: unknown }).text;
+  return typeof text === "string" && text !== "" ? text : undefined;
+}
+
+/**
+ * A description is tail text on every step of the run, so it is capped. The cap
+ * is applied before the result is journaled, so a replay carries the same text.
+ */
+function clampDescription(text: string): string {
+  if (text.length <= MAX_DESCRIPTION_CHARS) return text;
+  return `${text.slice(0, MAX_DESCRIPTION_CHARS)}\n[description truncated]`;
 }
 
 function stringify(value: unknown): string {

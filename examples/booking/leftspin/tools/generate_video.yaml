@@ -1,4 +1,4 @@
-description: Generate a short silent clip from a text prompt. Returns an attachment.
+description: Generate a short silent clip from a text prompt. Pass reference_id to animate an image or edit a video. Returns an attachment.
 mode: reconcilable
 schema:
   type: object
@@ -21,6 +21,6 @@ schema:
         - "1:1"
     reference_id:
       type: string
-      description: id of an image attachment in this run to animate
+      description: id of an image attachment to animate (image-to-video) or a video attachment to edit (video-to-video)
   required: [prompt]
   additionalProperties: false
