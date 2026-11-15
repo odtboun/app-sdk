@@ -1,6 +1,6 @@
 # AGENTS.md — read this before changing anything
 
-`@leftspin/harness` is a **library**, not a program: it is imported into someone's backend. That single
+`app-harness` is a **library**, not a program: it is imported into someone's backend. That single
 fact decides most of the rules below.
 
 ## Hard rules
@@ -31,9 +31,9 @@ npm test                     # node --test on the .ts sources; no build step
 npm run typecheck            # tsc --noEmit: strict, noUncheckedIndexedAccess
 npm run build && npm pack --dry-run
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
-node src/cli.ts --dir examples/booking/leftspin describe
-node src/cli.ts --dir examples/booking/leftspin push --dry-run   # the spec a runtime receives
-node src/cli.ts --dir examples/booking/leftspin run "generate an image" --image photo.png   # media in
+node src/cli.ts --dir examples/booking/app-harness describe
+node src/cli.ts --dir examples/booking/app-harness push --dry-run   # the spec a runtime receives
+node src/cli.ts --dir examples/booking/app-harness run "generate an image" --image photo.png   # media in
 ```
 
 All of it must stay green, and it must stay fast (currently ~5s, because everything is local and the

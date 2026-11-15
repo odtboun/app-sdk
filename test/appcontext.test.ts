@@ -90,7 +90,7 @@ test("editing a tool declaration changes the config hash", async () => {
 test("missing app.md explains how to fix it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "leftspin-empty-"));
   try {
-    await assert.rejects(loadAppContext(dir), /leftspin init/);
+    await assert.rejects(loadAppContext(dir), /app-harness init/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

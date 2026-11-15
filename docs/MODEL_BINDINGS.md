@@ -93,7 +93,7 @@ GET /v1/models
 ```
 
 `available: false` with a `reason` is how a deployment stays up when one vendor's key is missing — you can
-always ask what the deployment can do. The harness's `leftspin describe` prints the same table locally.
+always ask what the deployment can do. The harness's `app-harness describe` prints the same table locally.
 
 ```
 POST /v1/models/{capability}
@@ -160,7 +160,7 @@ Recorded where §1–§8 left a choice to the implementation. Nothing above chan
 
 1. **Field names.** The binding is §2's JSON verbatim: `src/media/bindings.ts` renames nothing, because
    the document is what a binding *is*. The **result** is camelCase in TypeScript (`costMicros`,
-   `artifactId`, `price_micros_per_unit` stays as it is because it is part of the row). `leftspin call
+   `artifactId`, `price_micros_per_unit` stays as it is because it is part of the row). `app-harness call
    --json` prints §5's snake_case terminal shape (`artifact_id`, `cost_micros`), and that JSON is the wire
    form — same precedent as `docs/MEDIA.md` §12.1.
 2. **Two places for extras.** `fields.extras` is constants (a model pin, `enable_safety_checker`, a
@@ -188,7 +188,7 @@ Recorded where §1–§8 left a choice to the implementation. Nothing above chan
    `endpoint: "mock://local/<capability>"`, and `mockBindingFetch` answers them in-process. It reads the
    **body the executor built** and resolves the result URL to the bytes the provider produced, so a
    binding whose field names are wrong fails offline exactly as it would against a real vendor. That is
-   what makes `leftspin call` work with no key, and what lets the offline suite assert formats and costs
+   what makes `app-harness call` work with no key, and what lets the offline suite assert formats and costs
    rather than trust them.
 8. **`harness.invoke` is journaled at step `-2`** under the tool name `model.invoke`. Negative for
    `docs/MEDIA.md` §12.9's reason: it costs money, so it belongs in the journal, but it is not a model
@@ -206,7 +206,7 @@ Recorded where §1–§8 left a choice to the implementation. Nothing above chan
     numbers. A capability whose model is unset is **absent** from the table rather than defaulted to an
     invented id (`docs/MEDIA.md` §12.8), and the error names the variable that would supply it.
 11. **Availability.** `summarizeBindings` reports `available: false` with a `reason` when the binding's
-    `auth.env` is unset: the local form of §5's `GET /v1/models`, so `leftspin describe` can always answer
+    `auth.env` is unset: the local form of §5's `GET /v1/models`, so `app-harness describe` can always answer
     "what can this deployment do" without trying a call.
 12. **One known divergence, on the runtime's side.** `crates/agentos/src/providers/binding.rs` spells the
     same row with flat `auth_header` / `auth_env` / `auth_scheme` and `price_micros`, and sends

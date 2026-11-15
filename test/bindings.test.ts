@@ -514,7 +514,7 @@ test("summarizeBindings is GET /v1/models: what works, and why not", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The CLI end of it: `leftspin call` is `harness.invoke` with a print statement
+// The CLI end of it: `app-harness call` is `harness.invoke` with a print statement
 // ---------------------------------------------------------------------------
 
 test("the mock answers every capability through the same executor, with real bytes", async () => {

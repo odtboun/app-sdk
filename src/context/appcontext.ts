@@ -118,7 +118,7 @@ async function readContextFile(
     if (opts.required === true) {
       throw new HarnessError(
         "app_context_invalid",
-        `cannot read ${path}: ${(e as Error).message}. Run \`leftspin init\` to scaffold it.`,
+        `cannot read ${path}: ${(e as Error).message}. Run \`app-harness init\` to scaffold it.`,
         { path },
         { cause: e },
       );

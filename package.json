@@ -1,5 +1,5 @@
 {
-  "name": "@leftspin/harness",
+  "name": "app-harness",
   "version": "0.1.0",
   "description": "A byte-stable-prefix tool loop for mobile AI features. Import it into your own backend.",
   "license": "MIT",
@@ -35,7 +35,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "leftspin": "./dist/cli.js"
+    "app-harness": "./dist/cli.js"
   },
   "files": [
     "dist",

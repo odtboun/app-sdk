@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `leftspin` — the CLI.
+ * `app-harness` — the CLI.
  *
  * It exists so the first 30 seconds need no configuration: `init`, then `run`,
  * and you get a real run through the real loop with the mock provider, a
@@ -56,10 +56,10 @@ import { sha256Hex } from "./util/canonical.ts";
 
 const VERSION = "0.1.0";
 
-const HELP = `leftspin — a byte-stable-prefix tool loop for mobile AI features
+const HELP = `App Harness — a byte-stable-prefix tool loop for mobile AI features
 
 Usage
-  leftspin <command> [options]
+  app-harness <command> [options]
 
 Commands
   init [dir]              scaffold a leftspin/ app context (never overwrites)
@@ -68,7 +68,7 @@ Commands
   eval [name...]          run evals/*.jsonl
   call <capability> "prompt"  one model binding: text, or an artifact id and its cost
   bench                   prefix-cache benchmark: harness layout vs naive
-  push                    upload this app context to a runtime (leftspin push --app <id>)
+  push                    upload this app context to a runtime (app-harness push --app <id>)
   describe                print the app context and its hashes
   config                  print the resolved provider, model and paths
   help                    this text
@@ -116,16 +116,16 @@ Environment
   A .env file in the working directory is read if present.
 
 Examples
-  leftspin init && leftspin run "find me a flight to Lisbon"
-  OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
-  leftspin run "what is on this receipt?" --image ./receipt.png
-  leftspin run "what happens in this clip?" --video ./clip.mp4 --no-video-in --media mock
-  leftspin run "generate an image of a cat" --media mock
-  leftspin call video_understanding --video ./clip.mp4 "what happens in this clip?"
-  leftspin call image "a watercolour cat" --media mock
-  leftspin call stt --audio ./note.wav
-  leftspin eval && leftspin bench
-  leftspin push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
+  app-harness init && app-harness run "find me a flight to Lisbon"
+  OPENAI_API_KEY=sk-... app-harness --provider openai run "hello"
+  app-harness run "what is on this receipt?" --image ./receipt.png
+  app-harness run "what happens in this clip?" --video ./clip.mp4 --no-video-in --media mock
+  app-harness run "generate an image of a cat" --media mock
+  app-harness call video_understanding --video ./clip.mp4 "what happens in this clip?"
+  app-harness call image "a watercolour cat" --media mock
+  app-harness call stt --audio ./note.wav
+  app-harness eval && app-harness bench
+  app-harness push --app app_... --secret-key sk_...   (needs a runtime; --dry-run sends nothing)
 `;
 
 interface Args {
@@ -659,15 +659,15 @@ If the user asks about a refund:
   data/             the journal (git-ignored)
 
 Next:
-  leftspin run "find me a flight to Lisbon"    # works with no API key
-  OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
+  app-harness run "find me a flight to Lisbon"    # works with no API key
+  OPENAI_API_KEY=sk-... app-harness --provider openai run "hello"
 `);
   return 0;
 }
 
 async function cmdRun(args: Args): Promise<number> {
   const input = args.positional.join(" ");
-  if (input.trim() === "") throw new Error('run needs input, e.g. leftspin run "find me a flight"');
+  if (input.trim() === "") throw new Error('run needs input, e.g. app-harness run "find me a flight"');
 
   const resolved = await resolveAll(args);
   if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
@@ -755,7 +755,7 @@ function unitLabel(unit: BillingUnit, quantity: number): string {
 }
 
 /**
- * `leftspin call <capability> "prompt"` — one binding call, printed.
+ * `app-harness call <capability> "prompt"` — one binding call, printed.
  *
  * It goes through `harness.invoke`, so it is journaled like a media tool: the
  * artifact lands in the blob store beside the journal, and the cost is the
@@ -848,7 +848,7 @@ async function cmdDev(args: Args): Promise<number> {
   if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
   const harness = await buildHarness(resolved, args);
   process.stdout.write(
-    `leftspin dev — ${resolved.providerName}, journal ${resolved.journalPath}\n(/quit to exit, /new for a fresh run)\n\n`,
+    `app-harness dev — ${resolved.providerName}, journal ${resolved.journalPath}\n(/quit to exit, /new for a fresh run)\n\n`,
   );
 
   // Iterating the interface, not `question()`: question() never settles once
@@ -1064,7 +1064,7 @@ async function cmdDescribe(args: Args): Promise<number> {
     `          text: ${resolved.providerName} — ${inputCapabilityLine(resolved.provider)}`,
     `attached  ${String(attachments.length)}${attachments.length === 0 ? "" : ` (${attachments.map((a) => `${a.name ?? a.id} ${a.mime}`).join(", ")})`}`,
     "",
-    "bindings:  (the local equivalent of GET /v1/models — `leftspin call <capability>`)",
+    "bindings:  (the local equivalent of GET /v1/models — `app-harness call <capability>`)",
     ...bindingTable(configuredBindings(resolved)),
     "tools:",
     ...context.toolDecls.map((decl) => {
@@ -1092,7 +1092,7 @@ async function cmdConfig(args: Args): Promise<number> {
   const lines = [
     `provider  ${resolved.providerName}${resolved.note === null ? "" : " (fallback)"}`,
     `model     ${resolved.model ?? context?.model.default ?? resolved.provider.defaultModel ?? "(provider default)"}`,
-    `context   ${resolved.contextDir}${context === null ? " (missing — run leftspin init)" : ""}`,
+    `context   ${resolved.contextDir}${context === null ? " (missing — run app-harness init)" : ""}`,
     `journal   ${resolved.journalPath}`,
     `pricing   in ${String(resolved.provider.pricing.inputPerMTok)}/Mtok · cached ${String(resolved.provider.pricing.cachedInputPerMTok)}/Mtok · out ${String(resolved.provider.pricing.outputPerMTok)}/Mtok`,
   ];

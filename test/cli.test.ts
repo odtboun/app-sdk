@@ -123,7 +123,7 @@ test("a missing context explains how to create one", async () => {
   await withDir(async (dir) => {
     const { code, stderr } = run(["run", "hello"], dir);
     assert.equal(code, 1);
-    assert.match(stderr, /leftspin init/);
+    assert.match(stderr, /app-harness init/);
   });
 });
 
@@ -147,7 +147,7 @@ test("dev reads turns from stdin and reports each one", async () => {
       env: { ...process.env, NODE_NO_WARNINGS: "1", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", LEFTSPIN_PROVIDER: "" },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /leftspin dev/);
+    assert.match(result.stdout, /app-harness dev/);
     assert.match(result.stdout, /cost \$/);
   });
 });

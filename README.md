@@ -1,4 +1,4 @@
-# @leftspin/harness
+# App Harness
 
 A **byte-stable-prefix tool loop** for mobile AI features. A library, not a program: import the loop
 into your own backend — an Express handler, a Lambda, a worker — and it assembles your app's context
@@ -8,9 +8,9 @@ cache hits and cost per run.
 No account, no network, no daemon, no working directory. Zero runtime dependencies.
 
 ```bash
-npm i @leftspin/harness
-npx leftspin init
-npx leftspin run "find flights from Istanbul to Lisbon"
+npm i app-harness
+npx app-harness init
+npx app-harness run "find flights from Istanbul to Lisbon"
 ```
 
 ```
@@ -50,7 +50,7 @@ step, in integer micro-dollars, and reported as a metrics line — the same numb
 ## In your own backend
 
 ```ts
-import { createHarness, openAICompatibleProvider, sqliteStore } from "@leftspin/harness";
+import { createHarness, openAICompatibleProvider, sqliteStore } from "app-harness";
 import config from "./leftspin.config.ts";
 
 const harness = await createHarness({
@@ -206,9 +206,9 @@ An attachment cannot change `appPrefixHash`. That is a test (`test/media.test.ts
 ### Attach a file
 
 ```bash
-leftspin init
-leftspin run "what is on this receipt" --image ./receipt.png   # --image/--audio/--video, repeatable
-leftspin describe --image ./receipt.png                        # what that run will send
+app-harness init
+app-harness run "what is on this receipt" --image ./receipt.png   # --image/--audio/--video, repeatable
+app-harness describe --image ./receipt.png                        # what that run will send
 ```
 
 ```
@@ -246,7 +246,7 @@ order is a test (`test/video.test.ts`):
 3. **fail closed** — `media_unsupported`, naming both routes in the message.
 
 ```bash
-leftspin run "what happens in this clip" --video ./clip.mp4 --no-video-in --media mock
+app-harness run "what happens in this clip" --video ./clip.mp4 --no-video-in --media mock
 ```
 
 ```
@@ -309,7 +309,7 @@ same crash discipline the booking example uses for a seat. The declarations live
 any other tool (`tools/generate_image.yaml`); the handlers come from the media provider:
 
 ```ts
-import { createHarness, mockProvider, mockMediaProvider } from "@leftspin/harness";
+import { createHarness, mockProvider, mockMediaProvider } from "app-harness";
 
 const harness = await createHarness({
   context: "./leftspin",          // declares tools/generate_image.yaml
@@ -324,7 +324,7 @@ result.metrics.mediaCostUsd;    // 0.003
 ```
 
 ```
-$ leftspin run "generate an image of a cat" --media mock
+$ app-harness run "generate an image of a cat" --media mock
 [tool] generate_image {"prompt":"generate an image of a cat"}
 [result] ok
 [artifact] att_95819dcfe165 image (image/png) · mock/mock-png-v1 · $0.003000 · generate_image
@@ -391,7 +391,7 @@ never sent empty. `result_paths` is a list because vendors disagree (`{output}` 
 one POST; `queue` is submit → poll → fetch.
 
 ```bash
-leftspin call video_understanding --video ./clip.mp4 "what happens in this clip?"
+app-harness call video_understanding --video ./clip.mp4 "what happens in this clip?"
 ```
 ```
 mock/mock-video-understanding-v1 · video_understanding · 3 seconds · $0.006000
@@ -401,7 +401,7 @@ clip.mp4 is a short clip with no audio track, described without decoding it. It 
 A vendor this package has never heard of — its own model, field names and price, in one flag:
 
 ```bash
-leftspin call video_understanding --video ./clip.mp4 "what happens?" \
+app-harness call video_understanding --video ./clip.mp4 "what happens?" \
   --binding '{"capability":"video_understanding","provider":"acme","model":"acme/vision-7b",
     "endpoint":"mock://local/video_understanding","transport":"sync",
     "auth":{"header":"","scheme":"","env":""},
@@ -423,7 +423,7 @@ out.text;        // "…"
 out.costMicros;  // 6000 — 3 s × 2,000 µ$, from the row's unit and price
 ```
 
-`leftspin describe` prints the table, the local equivalent of the runtime's `GET /v1/models`; a row whose
+`app-harness describe` prints the table, the local equivalent of the runtime's `GET /v1/models`; a row whose
 key is missing shows as unavailable with the variable named. `test/bindings.test.ts` runs a made-up vendor
 with different field names, a dotted path into an array and a price per minute through the *same*
 `invokeBinding` as Fal, which is the proof that no vendor is a code path. What a binding deliberately
@@ -432,12 +432,12 @@ cannot do — upload-then-call, OAuth, streaming, reranking, cheapest-that-works
 
 ## Benchmarks
 
-`leftspin bench` compares two prompt layouts on the same content and the same model: the packager's
+`app-harness bench` compares two prompt layouts on the same content and the same model: the packager's
 (stable prefix first) against the shape a hand-rolled `fetch` produces (timestamp first). Numbers come
 from provider usage, not from arithmetic on characters.
 
 ```
-$ leftspin bench --iterations 20
+$ app-harness bench --iterations 20
 
 mock · gpt-4o-mini · 20 requests/layout · simulated usage (mock provider)
 prefix ≈ 307 tokens (estimated from characters)
@@ -463,7 +463,7 @@ the report says so.
 The same interface, one config change:
 
 ```ts
-import { createRemoteHarness } from "@leftspin/harness";
+import { createRemoteHarness } from "app-harness";
 
 const harness = await createRemoteHarness({
   baseUrl: "https://your-runtime.example.com",
@@ -488,7 +488,7 @@ documented contract, and `mapEvent` is the hook for a runtime that says somethin
 than reading your files:
 
 ```bash
-npx leftspin push --api https://your-runtime.example.com \
+npx app-harness push --api https://your-runtime.example.com \
   --app app_… --secret-key sk_…          # or LEFTSPIN_API / LEFTSPIN_SECRET_KEY
 ```
 
@@ -548,21 +548,21 @@ Not a limitation to discover later — the list is the design.
 ## Commands
 
 ```bash
-leftspin init [dir]           # scaffold leftspin/ (never overwrites a prompt)
-leftspin run "<input>"        # one run, streamed, then a metrics line
-leftspin dev                  # interactive loop
-leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
-leftspin call <capability>    # one model binding: text, or an artifact id and its cost
-leftspin bench [--live]       # two prompt layouts, measured
-leftspin describe             # the context, its hashes, tools and their modes
-leftspin config               # resolved provider, model, paths
-leftspin push                 # upload the context to a runtime as a new version
+app-harness init [dir]           # scaffold leftspin/ (never overwrites a prompt)
+app-harness run "<input>"        # one run, streamed, then a metrics line
+app-harness dev                  # interactive loop
+app-harness eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
+app-harness call <capability>    # one model binding: text, or an artifact id and its cost
+app-harness bench [--live]       # two prompt layouts, measured
+app-harness describe             # the context, its hashes, tools and their modes
+app-harness config               # resolved provider, model, paths
+app-harness push                 # upload the context to a runtime as a new version
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
 `--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
 `--live`, `--json`, `-q`; `call` adds `--binding`, `--param`, `--url`; `push` adds `--api`, `--app`,
-`--secret-key`, `--dry-run`. `leftspin help` for the full text.
+`--secret-key`, `--dry-run`. `app-harness help` for the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
 `LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`, `LEFTSPIN_MEDIA` (`mock | fal | none`), and for
