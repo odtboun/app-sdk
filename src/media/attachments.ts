@@ -114,9 +114,20 @@ export function attachmentMeta(attachment: Attachment): Record<string, unknown> 
   };
 }
 
-/** The heading: `name`, falling back to the id. */
+/**
+ * The heading: `name`, falling back to the id.
+ *
+ * A name comes from an upload, so it is untrusted text that lands verbatim in the tail.
+ * Newlines would let it open a new section — `# System`, or another attachment block —
+ * and control characters would corrupt the line. The runtime does the same thing in
+ * `attachment::sanitize_name`, and the two must agree or the same attachment renders two
+ * different tails.
+ */
 export function attachmentTitle(attachment: Attachment): string {
-  const name = attachment.name?.trim();
+  const name = attachment.name
+    ?.replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
   return name === undefined || name === "" ? attachment.id : name;
 }
 

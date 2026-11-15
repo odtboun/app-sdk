@@ -8,3 +8,4 @@ leftspin/data/
 
 # generated media, next to the example journal
 examples/booking/leftspin/data/blobs/
+examples/booking/leftspin/data/journal.db

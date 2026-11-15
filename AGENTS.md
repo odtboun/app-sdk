@@ -33,6 +33,7 @@ npm run build && npm pack --dry-run
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
 node src/cli.ts --dir examples/booking/leftspin describe
 node src/cli.ts --dir examples/booking/leftspin push --dry-run   # the spec a runtime receives
+node src/cli.ts --dir examples/booking/leftspin run "generate an image" --image photo.png   # media in
 ```
 
 All of it must stay green, and it must stay fast (currently ~5s, because everything is local and the
@@ -53,11 +54,13 @@ src/loop/tools.ts         binding checks, idempotency key, timeout, bounded para
 src/loop/validate.ts      JSON Schema subset, fails closed
 src/store/*.ts            the journal (memory + SQLite, WAL)
 src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
+src/media/*.ts            attachments, capability matrix, PNG/WAV/GIF writers, mock + Fal providers
 src/remote/client.ts      the same Harness interface against a runtime
 src/eval/*.ts             evals and the benchmark
-src/cli.ts                init / run / dev / eval / bench / describe / config / push
+src/cli.ts                init / run / dev / eval / bench / describe / config / push (+ --image/--audio/--video)
 test/crash.test.ts        real process death — the most important test in the repo
 test/providers.test.ts    real sockets, SSE written in 7-byte slices
+test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
 ```
 
 ## Invariants with tests (do not break these)
@@ -75,6 +78,11 @@ test/providers.test.ts    real sockets, SSE written in 7-byte slices
 | Cached tokens are counted once, per each provider's convention | `providers.test.ts`, `canonical.test.ts` |
 | The wire-byte sidecar reproduces the reported hashes | `harness.test.ts` |
 | The naive layout never hits the cache and the stable layout does | `eval.test.ts` (via `bench`) |
+| An attachment never changes `appPrefixHash` (`docs/MEDIA.md` §10) | `media.test.ts` |
+| Bytes never reach the journal, the prefix or an event — ids only | `media.test.ts`, `journal.test.ts` |
+| An unsupported modality fails before the fetch, naming modality and provider | `media.test.ts` |
+| A resumed run replays the artifact instead of regenerating | `media-tools.test.ts` |
+| An attachment name cannot open a new prompt section | `media.test.ts` |
 
 ## Node and tooling notes
 
