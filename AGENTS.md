@@ -55,9 +55,10 @@ src/loop/validate.ts      JSON Schema subset, fails closed
 src/store/*.ts            the journal (memory + SQLite, WAL)
 src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
 src/media/*.ts            attachments, capability matrix, PNG/WAV/GIF writers, mock + Fal providers
+src/media/bindings.ts     ModelBinding: one executor for any model, sync|queue, field map, result paths
 src/remote/client.ts      the same Harness interface against a runtime
 src/eval/*.ts             evals and the benchmark
-src/cli.ts                init / run / dev / eval / bench / describe / config / push (+ --image/--audio/--video)
+src/cli.ts                init / run / dev / eval / bench / describe / config / push / call
 test/crash.test.ts        real process death — the most important test in the repo
 test/providers.test.ts    real sockets, SSE written in 7-byte slices
 test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
@@ -83,6 +84,9 @@ test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decode
 | An unsupported modality fails before the fetch, naming modality and provider | `media.test.ts` |
 | A resumed run replays the artifact instead of regenerating | `media-tools.test.ts` |
 | An attachment name cannot open a new prompt section | `media.test.ts` |
+| A vendor with different field names needs config, not code | `bindings.test.ts` (made-up binding) |
+| A binding with no credential fails before any request | `bindings.test.ts` |
+| `harness.invoke` is journaled once; a resume does not pay twice | `bindings.test.ts` |
 
 ## Node and tooling notes
 
