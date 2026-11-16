@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 import { defineAppContext } from "../src/context/appcontext.ts";
 import { createHarness } from "../src/loop/harness.ts";
 import { scriptedProvider } from "../src/providers/mock.ts";
+import { memoryStore } from "../src/store/memory.ts";
 import { sqliteStore } from "../src/store/sqlite.ts";
+import { idempotencyKey } from "../src/loop/tools.ts";
 import type { Tool, ToolMode } from "../src/types.ts";
 
 /**
@@ -156,4 +158,65 @@ test("the journal survives the crash with the intent committed", async () => {
     assert.equal(record.results.length, 0, "the result was never committed");
     assert.match(record.intents[0]?.idempotencyKey ?? "", /^[0-9a-f]{64}$/);
   });
+});
+
+test("an intent with no step record is reconciled before the model is asked anything", async () => {
+  // The window `examples/crash-resume/` demonstrates, as an assertion: the process
+  // journaled the call, the effect landed, and the turn was never written. Before this
+  // was fixed, resume started at step 0 as if nothing had happened — the run finished
+  // "ok" with a dangling intent and no record of the money.
+  const store = memoryStore();
+  const runId = "run-orphan";
+  const args = { amount: 42 };
+  const key = idempotencyKey(runId, 0, "charge", args);
+  await store.createRun({
+    runId,
+    appId: "local",
+    shape: "converse",
+    trigger: "user",
+    inputHash: "h",
+    appPrefixHash: "p",
+    userBlockHash: null,
+    prefixTokensEst: 0,
+    model: "mock",
+    startedAt: Date.now(),
+  });
+  await store.putIntent({ runId, step: 0, callId: "call_0", tool: "charge", args, argsHash: "h", idempotencyKey: key, createdAt: Date.now() });
+
+  let executions = 0;
+  let reconciles = 0;
+  const charge: Tool = {
+    name: "charge",
+    description: "Charge the card once",
+    schema: { type: "object", properties: { amount: { type: "integer" } }, required: ["amount"], additionalProperties: false },
+    mode: "reconcilable",
+    async run() {
+      executions += 1;
+      return { charged: true };
+    },
+    async reconcile(k: string) {
+      reconciles += 1;
+      assert.equal(k, key);
+      return { charged: true, reconciled: true };
+    },
+  };
+
+  const harness = await createHarness({
+    context: {
+      dir: "mem", source: "programmatic", systemPrompt: "checkout", toolDecls: [], toolModes: {},
+      policy: {}, examples: "", model: {}, playbooks: new Map(), evals: [], configHash: "t",
+    },
+    provider: scriptedProvider([{ text: "Charged." }]),
+    tools: [charge],
+    store,
+  });
+
+  const result = await harness.run({ input: "buy the kettle", runId });
+  assert.equal(result.status, "ok");
+  assert.equal(reconciles, 1, "the tool was asked whether it already ran");
+  assert.equal(executions, 0, "and was not run a second time");
+  const journal = await store.getRun(runId);
+  assert.equal(journal?.results.length, 1, "the recovered result is in the journal, not just in memory");
+  assert.equal(journal?.results[0]?.idempotencyKey, key);
+  assert.ok(result.events.some((e) => e.t === "tool.result" && e.replayed === true));
 });

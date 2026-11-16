@@ -1,0 +1,11 @@
+name: charge_card
+description: Charge the customer's card once for an order.
+mode: reconcilable
+schema:
+  type: object
+  properties:
+    amount:
+      type: number
+      description: Amount in USD.
+  required: [amount]
+  additionalProperties: false

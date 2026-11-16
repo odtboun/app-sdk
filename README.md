@@ -108,6 +108,21 @@ needs a long-lived process with a writable disk. A serverless function keeps it 
 resume and exactly-once quietly stop being true while everything still appears to work.
 `examples/booking/run.ts` is the same harness as a CLI, if you want to see the loop without HTTP.
 
+### Watch a crash not double-charge
+
+Durability is the claim that is hardest to believe and easiest to show. Two commands, ten seconds:
+
+```bash
+node examples/crash-resume/demo.ts crash    # charges the card, then SIGKILLs itself mid-tool
+node examples/crash-resume/demo.ts resume   # reconcile → replay, not re-run
+node examples/crash-resume/demo.ts report   # charges: 1
+```
+
+The kill lands in the worst possible window: the journal has the intent, the money moved, the result
+was never written. On resume the tool is *asked* whether it already ran (`reconcile(key)`) instead of
+being re-run, and the recovered result is journaled. [examples/crash-resume/](examples/crash-resume/README.md)
+explains the write order and why the idempotency key is not the provider's call id.
+
 ## What this guarantees, and what proves it
 
 | Guarantee | Where |
@@ -562,12 +577,46 @@ prefix ≈ 307 tokens (estimated from characters)
   scales with the prefix: this measures the discount your provider actually gives.
 ```
 
-**Read the delta, not a headline.** The saving is bounded by two things: how much your provider
-discounts cached input, and how big the prefix is. A 50% cache discount (OpenAI-style) at a 300-token
-prefix gives about −40%; 90% (Anthropic-style) at a 6k-token prefix is where −62% comes from. `bench`
-prints the discount it measured so the number is never transferred to a setup it does not describe.
-`--live` runs the same table against a real API. With the mock provider the usage is *simulated* and
-the report says so.
+**Read the delta, not a headline — and do not quote this table.** The rows above are a mock-provider
+run: arithmetic on a price table, printed so the shape of the output is visible. It is not a measurement
+of your provider's cache. The saving is bounded by two things — how much your provider discounts cached
+input, and how big the prefix is — so a 50% discount at a 300-token prefix is about −40%, and 90% at 6k
+tokens is where −62% comes from. Both are your provider's numbers to confirm:
+
+```bash
+OPENAI_API_KEY=… app-harness bench --live --iterations 5
+```
+
+A live hit rate of 0 usually means the prefix is under the provider's ~1024-token minimum, or one byte
+in it changes per request. [docs/BENCH.md](docs/BENCH.md) has the three causes, the queries to run in
+production, and what the bench deliberately cannot see.
+
+## Reading the stream without dropping frames
+
+The wire is `text/event-stream` and **a frame can arrive split across reads**, or three frames can
+arrive in one. A parser that treats one `read()` as one event silently loses content — this shipped in
+a real Swift client and looked like "the model stops mid-sentence":
+
+```ts
+let buffer = "";
+for await (const chunk of res.body!) {
+  buffer += new TextDecoder().decode(chunk, { stream: true });
+  // split on the blank line that terminates a frame, keep the remainder for the next read
+  const frames = buffer.split("\n\n");
+  buffer = frames.pop() ?? "";
+  for (const frame of frames) {
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("data: ")) {
+        const event = JSON.parse(line.slice(6));
+        if (event.t === "text.delta") process.stdout.write(event.text);
+      }
+    }
+  }
+}
+```
+
+Two rules: buffer until `\n\n`, and keep the trailing partial frame. The runtime's `GET /v1/runs/{id}/events`
+sends the same framing, so one parser covers both.
 
 ## Running against a runtime (durability you cannot get on a laptop)
 

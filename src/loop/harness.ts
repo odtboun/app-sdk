@@ -362,6 +362,8 @@ export class AppHarness implements Harness {
     const messages: ChatMessage[] = [];
     const seenIntents = new Set<string>((prior?.intents ?? []).map((i) => i.idempotencyKey));
     const resultsByKey = new Map<string, ToolResultRecord>();
+    /** Calls already announced to the event stream by the orphan-intent pass. */
+    const announced = new Set<string>();
     let step = 0;
 
     if (prior !== null) {
@@ -392,6 +394,66 @@ export class AppHarness implements Harness {
           });
         }
       }
+      // ---- orphan intents ------------------------------------------------
+      // An intent with no step record means the process died after journaling the call
+      // and before the assistant's turn was written. The effect may have landed, so it
+      // is resolved BEFORE the model is asked anything: a run must never report "ok"
+      // while an effect of unknown outcome sits in its journal.
+      const recordedSteps = new Set(prior.steps.map((r) => r.step));
+      const answered = new Set(prior.results.map((r) => r.idempotencyKey));
+      for (const intent of prior.intents) {
+        if (recordedSteps.has(intent.step) || answered.has(intent.idempotencyKey)) continue;
+        const binding = this.runtime.bindings.get(intent.tool) ?? null;
+        const recovery = await this.recover(
+          { callId: intent.callId, name: intent.tool, binding },
+          intent.idempotencyKey,
+          { runId, step: intent.step },
+          limits,
+          signal,
+        );
+        // Nothing landed: the effect never happened, so the model starts that step
+        // again from a clean journal.
+        if (recovery.kind === "execute") continue;
+        if (recovery.kind === "fatal") {
+          // A run whose effect cannot be resolved ends as a failed run, like the same
+          // decision taken mid-loop: the caller reads a status, not a rejected promise.
+          await finish("error", recovery.error.code, {
+            message: recovery.error.message,
+            ...recovery.error.detail,
+          });
+          return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
+        }
+
+        // Reconciled: the result is the durable fact, so it is journaled now. The step
+        // itself is NOT advanced — the model's next turn lands on the same step, so if
+        // it re-issues the same call the key matches and the journal replays it instead
+        // of charging again. If it answers with text instead, the recovered result stays
+        // in the journal rather than vanishing with the dead attempt.
+        await this.store.putResult(recovery.result);
+        prior.results.push(recovery.result);
+        resultsByKey.set(recovery.result.idempotencyKey, recovery.result);
+        seenIntents.add(intent.idempotencyKey);
+        messages.push({
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: intent.callId, name: intent.tool, args: JSON.stringify(intent.args ?? {}) }],
+        });
+        messages.push({
+          role: "tool",
+          content: recovery.result.ok ? stringify(recovery.result.output) : `error: ${recovery.result.error ?? "failed"}`,
+          toolCallId: recovery.result.callId,
+          toolName: recovery.result.tool,
+        });
+        announced.add(recovery.result.idempotencyKey);
+        emit({
+          t: "tool.result",
+          id: recovery.result.callId,
+          ok: recovery.result.ok,
+          ...(recovery.result.ok ? { output: recovery.result.output } : { error: recovery.result.error ?? "failed" }),
+          replayed: true,
+        });
+      }
+
       // Artifacts from an earlier attempt at this same run: they were paid for
       // then, so they are counted now and never generated again.
       for (const result of prior.results) {
@@ -762,7 +824,8 @@ export class AppHarness implements Harness {
       for (const entry of executed) {
         if (entry === null) continue;
         const { item, result, replayed } = entry;
-        emit({
+        const alreadyAnnounced = announced.delete(item.key);
+        if (!alreadyAnnounced) emit({
           t: "tool.result",
           id: item.callId,
           ok: result.ok,

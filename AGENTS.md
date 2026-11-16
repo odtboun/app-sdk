@@ -66,6 +66,7 @@ test/crash.test.ts        real process death — the most important test in the 
 test/providers.test.ts    real sockets, SSE written in 7-byte slices
 test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
 examples/server/          the reference backend: SSE framing, abort, user id, journal, S3 blobs
+examples/crash-resume/    SIGKILL inside a tool, then resume: one charge (see its README)
 docs/DEPLOY.md            host rules: long-lived process, writable disk, and the serverless trap
 ```
 
