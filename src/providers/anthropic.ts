@@ -9,6 +9,7 @@ import type {
   Pricing,
   Provider,
 } from "../types.ts";
+import { assertPricing } from "../util/money.ts";
 import { openStream, parseJsonFrame } from "./http.ts";
 import { readSse } from "./sse.ts";
 
@@ -83,6 +84,7 @@ export function anthropicProvider(options: AnthropicOptions): Provider {
   const baseUrl = (options.baseUrl ?? "https://api.anthropic.com").replace(/\/+$/, "");
   const defaultModel = options.model ?? "claude-3-5-haiku-latest";
   const pricing = options.pricing ?? ANTHROPIC_PRICING[defaultModel] ?? FALLBACK_PRICING;
+  assertPricing(pricing, "anthropicProvider");
 
   return {
     name: "anthropic",

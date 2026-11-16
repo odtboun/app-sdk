@@ -300,6 +300,11 @@ export class AppHarness implements Harness {
       costMicro: 0,
       /** Media is priced per image/second/minute/kchar, never in tokens. */
       mediaCostMicro: 0,
+      /** Sum of provider receipts, and how many steps actually reported one. */
+      providerCostMicro: 0,
+      providerCostSteps: 0,
+      reasoningTokens: 0,
+      reasoningSteps: 0,
       steps: 0,
       ttftMs: null as number | null,
     };
@@ -316,6 +321,8 @@ export class AppHarness implements Harness {
       llmCostUsd: microToUsd(totals.costMicro),
       mediaCostUsd: microToUsd(totals.mediaCostMicro),
       costUsd: microToUsd(totals.costMicro + totals.mediaCostMicro),
+      ...(totals.providerCostSteps === 0 ? {} : { providerCostUsd: microToUsd(totals.providerCostMicro) }),
+      ...(totals.reasoningSteps === 0 ? {} : { reasoningTokens: totals.reasoningTokens }),
       appPrefixHash: plan.appPrefix.hash,
       userBlockHash: plan.userBlock?.hash ?? null,
       prefixTokensEst: plan.appPrefix.tokensEst,
@@ -495,6 +502,10 @@ export class AppHarness implements Harness {
       let ttft: number | null = null;
       const streamed = { text: "", calls: new Map<number, { id?: string; name?: string; args: string }>() };
       let usage: Usage = { tokensIn: 0, tokensOut: 0, cacheRead: 0, cacheWrite: 0 };
+      // The provider's own receipt and reasoning count for THIS step. Undefined means
+      // "not reported", which is different from zero and must stay that way.
+      let stepProviderCostUsd: number | undefined;
+      let stepReasoningTokens: number | undefined;
       let finishReason: string | null = null;
 
       try {
@@ -520,6 +531,8 @@ export class AppHarness implements Harness {
                 cacheRead: chunk.cacheRead,
                 cacheWrite: chunk.cacheWrite,
               };
+              stepProviderCostUsd = chunk.providerCostUsd;
+              stepReasoningTokens = chunk.reasoningTokens;
               break;
             case "done":
               finishReason = chunk.finishReason;
@@ -541,7 +554,7 @@ export class AppHarness implements Harness {
       const calls = [...streamed.calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
 
       if (calls.length === 0) {
-        accumulate(totals, stepCost, usage);
+        accumulate(totals, stepCost, usage, stepProviderCostUsd, stepReasoningTokens);
         totals.steps = Math.max(totals.steps, step + 1);
         await recordStep({
           runId,
@@ -552,6 +565,8 @@ export class AppHarness implements Harness {
           cacheReadTokens: usage.cacheRead,
           cacheWriteTokens: usage.cacheWrite,
           costMicroUsd: stepCost,
+          ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
+          ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
           ttftMs: ttft,
           durationMs: this.now() - startedAt,
           finishReason,
@@ -574,7 +589,7 @@ export class AppHarness implements Harness {
             error: item.issues.map((i) => `${i.path}: ${i.message}`).join("; "),
           });
         }
-        accumulate(totals, stepCost, usage);
+        accumulate(totals, stepCost, usage, stepProviderCostUsd, stepReasoningTokens);
         totals.steps = Math.max(totals.steps, step + 1);
 
         if (repairsLeft > 0) {
@@ -596,6 +611,8 @@ export class AppHarness implements Harness {
             cacheReadTokens: usage.cacheRead,
             cacheWriteTokens: usage.cacheWrite,
             costMicroUsd: stepCost,
+            ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
+            ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
             ttftMs: ttft,
             durationMs: this.now() - startedAt,
             finishReason: "tool_args_invalid",
@@ -664,6 +681,7 @@ export class AppHarness implements Harness {
           signal,
           log: () => undefined,
           attachments: effectiveAttachments,
+          ...(input.user === undefined ? {} : { user: input.user }),
         }, limits.toolTimeoutMs);
 
         const record: ToolResultRecord = {
@@ -684,7 +702,7 @@ export class AppHarness implements Harness {
 
       if (fatal !== null) {
         const error: HarnessError = fatal;
-        accumulate(totals, stepCost, usage);
+        accumulate(totals, stepCost, usage, stepProviderCostUsd, stepReasoningTokens);
         totals.steps = Math.max(totals.steps, step + 1);
         await flush();
         await finish("error", error.code);
@@ -733,7 +751,7 @@ export class AppHarness implements Harness {
       }
       messages.push({ role: "assistant", content: streamed.text });
 
-      accumulate(totals, stepCost, usage);
+      accumulate(totals, stepCost, usage, stepProviderCostUsd, stepReasoningTokens);
       totals.steps = Math.max(totals.steps, step + 1);
       // Written only now, after its tools ran: the step record is the marker
       // that the side effects for that step are accounted for.
@@ -746,6 +764,8 @@ export class AppHarness implements Harness {
         cacheReadTokens: usage.cacheRead,
         cacheWriteTokens: usage.cacheWrite,
         costMicroUsd: stepCost,
+        ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
+        ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
         ttftMs: ttft,
         durationMs: this.now() - startedAt,
         finishReason,
@@ -1420,15 +1440,29 @@ function shapeOf(input: RunInput): RunMetrics["shape"] {
 }
 
 function accumulate(
-  totals: { tokensIn: number; tokensOut: number; cacheRead: number; cacheWrite: number; costMicro: number },
+  totals: {
+    tokensIn: number; tokensOut: number; cacheRead: number; cacheWrite: number; costMicro: number;
+    providerCostMicro: number; providerCostSteps: number;
+    reasoningTokens: number; reasoningSteps: number;
+  },
   costMicro: number,
   usage: Usage,
+  providerCostUsd?: number,
+  reasoningTokens?: number,
 ): void {
   totals.tokensIn += usage.tokensIn;
   totals.tokensOut += usage.tokensOut;
   totals.cacheRead += usage.cacheRead;
   totals.cacheWrite += usage.cacheWrite;
   totals.costMicro += costMicro;
+  if (providerCostUsd !== undefined) {
+    totals.providerCostMicro += Math.round(providerCostUsd * 1_000_000);
+    totals.providerCostSteps += 1;
+  }
+  if (reasoningTokens !== undefined) {
+    totals.reasoningTokens += reasoningTokens;
+    totals.reasoningSteps += 1;
+  }
 }
 
 function abortOrHarnessError(e: unknown, signal: AbortSignal): HarnessError {

@@ -1,3 +1,4 @@
+import { HarnessError } from "../errors.ts";
 import type { Pricing } from "../types.ts";
 
 /**
@@ -7,6 +8,27 @@ import type { Pricing } from "../types.ts";
  * micro-dollars — an exact integer. Accumulating micro-dollars means a 12-step
  * run cannot drift by a rounding error and a budget check cannot flip on one.
  */
+
+/**
+ * Prices arrive from users — and from JavaScript, where nothing type-checks them. A
+ * table keyed by model where an object was expected, or a string, or NaN, makes every
+ * cost NaN; that reaches the journal as a NULL and fails *after* the model call was
+ * paid for. Refuse it at construction instead, where it is a typo rather than a bill.
+ */
+export function assertPricing(pricing: Pricing, where: string): void {
+  const fields = ["inputPerMTok", "cachedInputPerMTok", "outputPerMTok", "cacheWritePerMTok"] as const;
+  for (const field of fields) {
+    const value = (pricing as unknown as Record<string, unknown>)[field];
+    if (field === "cacheWritePerMTok" && value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new HarnessError(
+        "config_invalid",
+        `${where}: pricing.${field} must be a finite, non-negative number of USD per million tokens, got ${JSON.stringify(value)}. Pass one object — { inputPerMTok, cachedInputPerMTok, outputPerMTok } — not a table keyed by model.`,
+        { pricing, field },
+      );
+    }
+  }
+}
 
 export interface Usage {
   /** Uncached input tokens only. See the invariant on ChatEvent.usage. */

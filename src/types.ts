@@ -375,6 +375,14 @@ export type ChatEvent =
       tokensOut: number;
       cacheRead: number;
       cacheWrite: number;
+      /**
+       * What the provider says it will bill, in USD. Present only when the provider
+       * reports it (OpenRouter does, via `usage.cost`); absent, never zero — a false
+       * zero in a cost report is worse than a null.
+       */
+      providerCostUsd?: number;
+      /** Reasoning models: the part of `tokensOut` spent thinking. */
+      reasoningTokens?: number;
     }
   | { t: "done"; finishReason: "stop" | "tool_calls" | "length" | "error" };
 
@@ -476,6 +484,10 @@ export interface StepRecord {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   costMicroUsd: number;
+  /** The provider's own receipt for this step, when it returns one. */
+  providerCostMicroUsd?: number;
+  /** Reasoning tokens billed inside `tokensOut`, when the provider reports them. */
+  reasoningTokens?: number;
   ttftMs: number | null;
   durationMs: number;
   finishReason: string | null;
@@ -552,6 +564,15 @@ export interface ToolCtx {
    * attachment id the model passed as an argument.
    */
   attachments?: Attachment[];
+  /**
+   * The run's caller — the same `user` the run was started with.
+   *
+   * Read this instead of keeping a "current user" on the module: handlers are bound
+   * once at construction, so a module-level value leaks into a concurrent request for
+   * a different user, which is precisely the bug per-user isolation exists to stop.
+   * One harness, many users, is the intended shape.
+   */
+  user?: { id: string; profile?: Record<string, unknown> };
 }
 
 export interface Tool {
@@ -628,6 +649,15 @@ export interface RunMetrics {
   mediaCostUsd: number;
   /** llmCostUsd + mediaCostUsd. One number to put in a budget check. */
   costUsd: number;
+  /**
+   * Sum of what the providers said they would bill, when any of them said. This is
+   * the receipt; `costUsd` is our estimate from a price table. They disagree the
+   * moment a router sends a request to a different vendor — quote both, or quote
+   * this one to a customer.
+   */
+  providerCostUsd?: number;
+  /** Reasoning tokens across the run, when the provider reports them. */
+  reasoningTokens?: number;
   appPrefixHash: string;
   userBlockHash: string | null;
   prefixTokensEst: number;

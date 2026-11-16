@@ -181,7 +181,9 @@ export default {
     schema: { type: "object", properties: { flight_id: { type: "string" }, passenger: { type: "string" } },
               required: ["flight_id", "passenger"], additionalProperties: false },
     async run(args, ctx) {
-      // ctx.idempotencyKey is stable across replays: pass it to your API as a
+      // ctx.user is this run's caller (same shape as RunInput.user): per-user tools
+      // read it here rather than from module state, which would leak across
+      // concurrent requests. ctx.idempotencyKey is stable across replays: pass it as a
       // dedup header and a retry collapses server-side.
       return await chargeCard(args.flight_id, ctx.idempotencyKey);
     },
@@ -208,6 +210,8 @@ the key useless exactly when it matters.
   runId, status, output,
   metrics: { ttftMs, steps, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens,
              llmCostUsd, mediaCostUsd, costUsd,      // costUsd = llm + media
+             providerCostUsd,      // the provider's own receipt, when it returns one
+             reasoningTokens,      // the thinking billed inside tokensOut
              appPrefixHash, userBlockHash, prefixTokensEst, shape },
   events, steps, artifacts,   // artifacts: generated media, with provenance and cost
 }
@@ -215,6 +219,12 @@ the key useless exactly when it matters.
 
 `shape` (`extract | media | converse | plan | research | transact | ui | batch`) is recorded so cost and
 latency can be attributed per workload later, without the loop special-casing any vertical.
+
+`costUsd` is **our estimate** from a price table; `providerCostUsd` is **the receipt** from the provider
+(OpenRouter returns one, and it differs the moment a router sends the request to a different vendor).
+Both are reported because neither is the truth on its own: quote the estimate for planning, the receipt
+to a customer. `reasoningTokens` is the part of `tokensOut` spent thinking — on a reasoning model it is
+the dominant cost term, and a provider that does not report it leaves the field absent rather than zero.
 
 Every run also ends with a terminal event, always exactly one:
 

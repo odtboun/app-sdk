@@ -16,6 +16,7 @@ import type {
   Pricing,
   Provider,
 } from "../types.ts";
+import { assertPricing } from "../util/money.ts";
 import { openStream, parseJsonFrame } from "./http.ts";
 import { readSse } from "./sse.ts";
 
@@ -75,6 +76,9 @@ interface OpenAIDelta {
     prompt_tokens?: number;
     completion_tokens?: number;
     prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
+    /** OpenRouter's own receipt for the request, in USD. */
+    cost?: number;
   } | null;
 }
 
@@ -82,6 +86,7 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
   const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const defaultModel = options.model ?? "gpt-4o-mini";
   const pricing = options.pricing ?? OPENAI_PRICING[defaultModel] ?? FALLBACK_PRICING;
+  assertPricing(pricing, "openAICompatibleProvider");
   const name = options.headers?.["x-provider-name"] ?? "openai";
 
   return {
@@ -138,11 +143,17 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
         if (parsed.usage !== undefined && parsed.usage !== null) {
           const promptTokens = parsed.usage.prompt_tokens ?? 0;
           const cached = parsed.usage.prompt_tokens_details?.cached_tokens ?? 0;
+          const reasoning = parsed.usage.completion_tokens_details?.reasoning_tokens;
+          const receipt = parsed.usage.cost;
           usage = {
             tokensIn: Math.max(0, promptTokens - cached),
             tokensOut: parsed.usage.completion_tokens ?? 0,
             cacheRead: cached,
             cacheWrite: 0,
+            // Both are optional on purpose: absent means "the provider did not say",
+            // which a caller must not read as zero.
+            ...(typeof receipt === "number" && Number.isFinite(receipt) ? { providerCostUsd: receipt } : {}),
+            ...(typeof reasoning === "number" && Number.isFinite(reasoning) ? { reasoningTokens: reasoning } : {}),
           };
         }
 

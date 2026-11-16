@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { createHarness } from "../src/loop/harness.ts";
 import { defineAppContext, loadAppContext } from "../src/context/appcontext.ts";
 import { mockProvider, scriptedProvider, type MockTurn } from "../src/providers/mock.ts";
+import { anthropicProvider } from "../src/providers/anthropic.ts";
+import { openAICompatibleProvider } from "../src/providers/openai.ts";
 import { memoryStore } from "../src/store/memory.ts";
 import type { ChatRequest, ContentPart, Event, Harness, Provider, Tool } from "../src/types.ts";
 import { idempotencyKey } from "../src/loop/tools.ts";
@@ -792,5 +794,87 @@ test("the declared mode wins over the handler's", async () => {
   await assert.rejects(
     createHarness({ context: FIXTURE, provider: mockProvider(), tools: handlers }),
     /declares mode 'reconcilable' but has no reconcile/,
+  );
+});
+
+test("a tool sees its own run's user, never the previous request's", async () => {
+  // Handlers are bound once at construction, so the only safe place for the caller is
+  // the tool context. Two runs in flight at once is what exposes a module-level
+  // "current user": with one, one tool reads the other user's id.
+  const seen: string[] = [];
+  const tools: Tool[] = [
+    {
+      name: "whoami",
+      description: "Return the caller's id",
+      schema: { type: "object", properties: {}, additionalProperties: false },
+      async run(_args, ctx) {
+        const id = ctx.user?.id ?? "MISSING";
+        // Yield the event loop so the two runs interleave inside the tool.
+        await new Promise((resolve) => setTimeout(resolve, id === "alice" ? 5 : 1));
+        seen.push(id);
+        return { id };
+      },
+    },
+  ];
+  const harness = await harnessWith(
+    [
+      { toolCalls: [{ name: "whoami", args: {} }] },
+      { toolCalls: [{ name: "whoami", args: {} }] },
+      { text: "done" },
+      { text: "done" },
+    ],
+    { tools },
+  );
+
+  const [alice, bob] = await Promise.all([
+    harness.harness.run({ input: "who am I", user: { id: "alice" } }),
+    harness.harness.run({ input: "who am I", user: { id: "bob" } }),
+  ]);
+
+  assert.equal(alice.status, "ok");
+  assert.equal(bob.status, "ok");
+  assert.deepEqual(seen.sort(), ["alice", "bob"]);
+  const idOf = (result: typeof alice): unknown =>
+    result.events.filter((e) => e.t === "tool.result").map((e) => (e as { output?: { id?: string } }).output?.id)[0];
+  assert.equal(idOf(alice), "alice");
+  assert.equal(idOf(bob), "bob");
+});
+
+test("the provider's receipt and reasoning tokens are surfaced, and absent is not zero", async () => {
+  const reported = await harnessWith([
+    { text: "hi", usage: { providerCostUsd: 0.000321, reasoningTokens: 1696 } },
+  ]);
+  const withReceipt = await reported.harness.run({ input: "hi", shape: "converse" });
+  assert.equal(withReceipt.metrics.providerCostUsd, 0.000321);
+  assert.equal(withReceipt.metrics.reasoningTokens, 1696);
+  assert.equal(withReceipt.steps[0]?.providerCostMicroUsd, 321);
+  assert.equal(withReceipt.steps[0]?.reasoningTokens, 1696);
+  // The estimate stays the estimate: they are two different numbers.
+  assert.notEqual(withReceipt.metrics.costUsd, withReceipt.metrics.providerCostUsd);
+
+  const silent = await harnessWith([{ text: "hi" }]);
+  const withoutReceipt = await silent.harness.run({ input: "hi", shape: "converse" });
+  assert.equal(withoutReceipt.metrics.providerCostUsd, undefined);
+  assert.equal(withoutReceipt.metrics.reasoningTokens, undefined);
+  assert.equal("providerCostUsd" in (withoutReceipt.steps[0] ?? {}), false);
+});
+
+test("a price table where an object was expected is refused before any spend", async () => {
+  assert.throws(
+    () =>
+      openAICompatibleProvider({
+        apiKey: "k",
+        // The natural mistake: a table keyed by model, because OPENAI_PRICING is one.
+        pricing: { "gpt-4o-mini": { inputPerMTok: 1, cachedInputPerMTok: 1, outputPerMTok: 1 } } as never,
+      }),
+    /pricing\.inputPerMTok must be a finite, non-negative number/,
+  );
+  assert.throws(
+    () => openAICompatibleProvider({ apiKey: "k", pricing: { inputPerMTok: Number.NaN, cachedInputPerMTok: 0, outputPerMTok: 1 } }),
+    /pricing\.inputPerMTok/,
+  );
+  assert.throws(
+    () => anthropicProvider({ apiKey: "k", pricing: { inputPerMTok: 1, cachedInputPerMTok: 1, outputPerMTok: -1 } }),
+    /pricing\.outputPerMTok/,
   );
 });

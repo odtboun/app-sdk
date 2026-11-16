@@ -90,6 +90,8 @@ docs/DEPLOY.md            host rules: long-lived process, writable disk, and the
 | A resumed run replays the artifact instead of regenerating | `media-tools.test.ts` |
 | An attachment name cannot open a new prompt section | `media.test.ts` |
 | One copy of each schema: a stale handler copy is ignored, the declaration wins | `harness.test.ts` |
+| A tool's user comes from its own run, never from module state | `harness.test.ts` (interleaved runs) |
+| A receipt is absent when unreported, never zero | `harness.test.ts` |
 | A vendor with different field names needs config, not code | `bindings.test.ts` (made-up binding) |
 | A binding with no credential fails before any request | `bindings.test.ts` |
 | `harness.invoke` is journaled once; a resume does not pay twice | `bindings.test.ts` |

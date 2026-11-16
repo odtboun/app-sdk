@@ -18,7 +18,14 @@ import { estimateTokens } from "../util/canonical.ts";
 export interface MockTurn {
   text?: string;
   toolCalls?: Array<{ id?: string; name: string; args: unknown }>;
-  usage?: Partial<{ tokensIn: number; tokensOut: number; cacheRead: number; cacheWrite: number }>;
+  usage?: Partial<{
+    tokensIn: number;
+    tokensOut: number;
+    cacheRead: number;
+    cacheWrite: number;
+    providerCostUsd: number;
+    reasoningTokens: number;
+  }>;
   finishReason?: "stop" | "tool_calls" | "length" | "error";
   /** Throw instead of emitting, to exercise provider failure paths. */
   error?: string;
@@ -89,6 +96,10 @@ export function mockProvider(options: MockOptions = {}): Provider {
         tokensOut: turn.usage?.tokensOut ?? estimateTokens(turn.text ?? ""),
         cacheRead: turn.usage?.cacheRead ?? cacheRead,
         cacheWrite: turn.usage?.cacheWrite ?? 0,
+        // Passed through only when the script asks for it, so a test can prove that
+        // "not reported" stays undefined rather than becoming a false zero.
+        ...(turn.usage?.providerCostUsd === undefined ? {} : { providerCostUsd: turn.usage.providerCostUsd }),
+        ...(turn.usage?.reasoningTokens === undefined ? {} : { reasoningTokens: turn.usage.reasoningTokens }),
       };
 
       const text = turn.text ?? "";
