@@ -69,6 +69,7 @@ export function mockProvider(options: MockOptions = {}): Provider {
     // docs/MEDIA.md §5, the `mock` row: it "sees name + metadata" for every
     // modality, because the tail is the only place media is described to it.
     media: MOCK_MEDIA,
+    responseFormat: { jsonObject: true, jsonSchema: true },
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
       const systemBytes = req.system.map((s) => s.text).join("\n\n");
@@ -149,6 +150,11 @@ function defaultTurn(req: ChatRequest, turnIndex: number): MockTurn {
     }
   }
 
+  if (req.responseFormat?.type === "json_schema") {
+    // Conforming on purpose: offline tests can then assert the whole contract path
+    // (validate → accept) without a provider that supports schemas.
+    return { text: JSON.stringify(objectFromSchema(req.responseFormat.json_schema.schema)) };
+  }
   if (req.responseFormat?.type === "json_object") {
     return { text: JSON.stringify({ ok: true, input: content.slice(0, 200) }) };
   }
@@ -281,4 +287,22 @@ export function scriptedProvider(turns: MockTurn[], options: Omit<MockOptions, "
 
 export function textMessage(role: ChatMessage["role"], content: string): ChatMessage {
   return { role, content };
+}
+
+/** A minimal value that satisfies a schema: enough to exercise a contract offline. */
+export function objectFromSchema(schema: Record<string, unknown>): unknown {
+  const type = schema["type"];
+  if (type === "object" || schema["properties"] !== undefined) {
+    const props = (schema["properties"] ?? {}) as Record<string, Record<string, unknown>>;
+    const out: Record<string, unknown> = {};
+    for (const [key, sub] of Object.entries(props)) out[key] = objectFromSchema(sub);
+    return out;
+  }
+  if (type === "array") return [];
+  if (type === "number" || type === "integer") return 0;
+  if (type === "boolean") return true;
+  if (type === "null") return null;
+  const first = schema["enum"];
+  if (Array.isArray(first) && first.length > 0) return first[0];
+  return "mock";
 }

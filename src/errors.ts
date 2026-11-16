@@ -22,7 +22,9 @@ export type ErrorCode =
   | "schema_unsupported"
   | "aborted"
   | "store_error"
-  | "config_invalid";
+  | "config_invalid"
+  /** The answer did not satisfy `contract`, even after the one repair. */
+  | "contract_invalid";
 
 export class HarnessError extends Error {
   readonly code: ErrorCode;

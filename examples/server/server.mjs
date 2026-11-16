@@ -9,6 +9,9 @@
  * a user id from the caller, an abort when the app goes away, and a journal on disk
  * so a crash mid-run resumes instead of repeating a side effect.
  *
+ * Routes: POST /chat (streamed text), POST /extract (the same run with a `contract`,
+ * so the answer is a validated object), GET /health.
+ *
  * What it is not: production auth (that is your app's existing auth — the harness
  * only needs a stable user id), rate limiting, or TLS. Put it behind your platform's
  * ingress, or point the app at the runtime and delete this file entirely.
@@ -94,7 +97,8 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, provider: provider.name ?? "mock" }));
     return;
   }
-  if (req.method !== "POST" || (req.url ?? "").split("?")[0] !== "/chat") {
+  const path = (req.url ?? "").split("?")[0];
+  if (req.method !== "POST" || (path !== "/chat" && path !== "/extract")) {
     res.writeHead(404).end();
     return;
   }
@@ -133,8 +137,27 @@ const server = createServer(async (req, res) => {
   });
 
   try {
+    // `/extract` asks for a shape. `responseFormat: {type:"json_object"}` would only
+    // promise parseable JSON — a contract states the schema, validates the answer and
+    // spends one repair, so the app can decode fields instead of guessing keys.
+    const contract = path === "/extract"
+      ? {
+          name: "product",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              price_eur: { type: "number" },
+              in_stock: { type: "boolean" },
+            },
+            required: ["title", "price_eur", "in_stock"],
+            additionalProperties: false,
+          },
+        }
+      : undefined;
+
     const result = await harness.run(
-      { input: body.message, user: { id: userId } },
+      { input: body.message, user: { id: userId }, ...(contract === undefined ? {} : { contract }) },
       {
         signal: abort.signal,
         onEvent: (event) => {
@@ -145,6 +168,7 @@ const server = createServer(async (req, res) => {
     sse(res, "done", {
       runId: result.runId,
       status: result.status,
+      ...(contract === undefined ? {} : { output: result.output }),
       costUsd: result.metrics.costUsd,
       steps: result.metrics.steps,
       tokensIn: result.metrics.tokensIn,

@@ -203,6 +203,70 @@ The idempotency key is `sha256(runId, step, tool, args)` — derived from what t
 the provider's call id. A model re-issued after a crash invents a new call id; keying on it would make
 the key useless exactly when it matters.
 
+## Getting your shape out of a model
+
+`responseFormat: { type: "json_object" }` guarantees **parseable JSON, not your shape**. On its own it is
+how an app ships eleven fields that all render as `""`: the model answers valid JSON with invented keys,
+and nothing in the logs says so. There are two ways to fix that, and they compose.
+
+**Ask the provider to constrain generation** (where it exists):
+
+```ts
+await harness.run({ input, responseFormat: { type: "json_schema", json_schema: { name: "translation", schema } } })
+```
+
+**Or hand the run a contract** — provider-independent, validated, repaired once:
+
+```ts
+const result = await harness.run({
+  input: "안녕하세요",
+  contract: {
+    name: "translation",
+    schema: {
+      type: "object",
+      properties: {
+        translation: { type: "string" },
+        level: { type: "string", enum: ["beginner", "intermediate"] },
+      },
+      required: ["translation", "level"],
+      additionalProperties: false,
+    },
+    repair: 1,               // one more call, not a loop; 0 fails closed immediately
+  },
+});
+
+result.output;  // the parsed object, when status is "ok"
+```
+
+The schema is stated in the **tail** with the request (never the prefix, so the cache is unaffected),
+validated with the package's own validator, and an invalid answer costs exactly one repair — the failing
+paths go back in the tail as `# Artifact: contract_issues`. Still invalid: `status: "error"`,
+`reason: "contract_invalid"`, and `output.issues` lists the paths.
+
+`json_schema` is passed through on OpenAI-compatible providers. Anthropic has no `response_format`, so a
+request that sets one is refused (`schema_unsupported`) rather than sent with the field silently dropped —
+use `contract` there instead.
+
+### Constrain what the product needs, not what the schema can say
+
+Measured on a real app (a Korean-learning iOS app whose old backend ran five chained calls): stating the
+schema cut the work from five model calls to one. The next mistake cost more than the rewrite did.
+
+The schema said `cultural.alternatives: string`. The model kept returning an **array of strings**, and the
+app renders text and does not care — but every run paid a repair call:
+
+```
+$.cultural.alternatives: expected string, got array     3 runs out of 3
+```
+
+Accepting both spellings changed the same measurement from **2 calls, 1.49× the old cost** to **1 call,
+0.46×**. So:
+
+- prose fields: `anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }]`, joined in your
+  own mapping layer;
+- enums and ids: keep them strict — those are decisions, not formatting;
+- `additionalProperties: false` on the object, always: it is the field that catches invented keys.
+
 ## What a run reports
 
 ```ts

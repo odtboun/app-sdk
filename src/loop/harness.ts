@@ -46,6 +46,7 @@ import type {
   Tool,
   ToolResultRecord,
   ToolSchema,
+  Contract,
 } from "../types.ts";
 import { estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
@@ -58,7 +59,7 @@ import {
   type ToolBinding,
   type ToolRuntime,
 } from "./tools.ts";
-import { formatIssues, validateAgainstSchema, type ValidationIssue } from "./validate.ts";
+import { assertSupportedSchema, formatIssues, validateAgainstSchema, type ValidationIssue } from "./validate.ts";
 
 /**
  * The loop.
@@ -232,6 +233,14 @@ export class AppHarness implements Harness {
     const signal = opts.signal ?? new AbortController().signal;
     const limits = effectiveLimits(this.limits, input.budget);
     let plan = buildCachePlan(this.context, input, { maxUserBlockChars: limits.maxUserBlockChars });
+    if (input.contract !== undefined) {
+      // Fail closed on a keyword we cannot enforce, like a tool schema: a contract
+      // that silently ignores `oneOf` is worse than no contract.
+      assertSupportedSchema(input.contract.schema, `contract ${input.contract.name ?? "output"}`);
+      if (input.contract.repair !== undefined && input.contract.repair !== 0 && input.contract.repair !== 1) {
+        throw new HarnessError("config_invalid", "contract.repair is 0 or 1: more than one repair spends money to avoid stating a schema better");
+      }
+    }
     const runId = input.runId ?? randomUUID();
     // The boundary check (docs/MEDIA.md §7). A bad mime, too many attachments or
     // an oversized one fails here, before the run exists and before any spend.
@@ -471,6 +480,8 @@ export class AppHarness implements Harness {
     // ---- the loop --------------------------------------------------------
     const loaded = new Set<string>();
     let repairsLeft = 1;
+    // Separate from the tool-argument budget: a contract repair is a different failure.
+    let contractRepairsLeft = input.contract?.repair ?? 1;
 
     for (;;) {
       if (signal.aborted) {
@@ -573,6 +584,45 @@ export class AppHarness implements Harness {
           ...(streamed.text === "" ? {} : { text: streamed.text, textHash: sha256Hex(streamed.text) }),
         });
         await flush();
+
+        if (input.contract !== undefined) {
+          const verdict = checkContract(input.contract, streamed.text);
+          if (verdict.ok) {
+            await finish("ok", undefined, verdict.value);
+            return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
+          }
+          if (contractRepairsLeft > 0) {
+            // One more turn, in the same run: same journal, same budget, and the
+            // issue paths are what make the repair cheap instead of a rewrite.
+            contractRepairsLeft -= 1;
+            messages.push({ role: "assistant", content: streamed.text });
+            // The issues go into the tail as an artifact, not into the system block:
+            // they change per request, and the prefix has to stay byte-identical.
+            plan = buildCachePlan(
+              this.context,
+              {
+                ...input,
+                artifacts: [
+                  ...(input.artifacts ?? []),
+                  {
+                    name: "contract_issues",
+                    text: [
+                      "That answer did not satisfy the contract. Return the whole object again, fixing exactly these paths:",
+                      ...verdict.issues.map((issue) => `- ${issue.path}: ${issue.message}`),
+                    ].join("\n"),
+                  },
+                ],
+              },
+              { maxUserBlockChars: limits.maxUserBlockChars },
+            );
+            step += 1;
+            continue;
+          }
+          // Fail closed, naming the paths: a caller can repair its prompt, not guess.
+          await finish("error", "contract_invalid", { issues: verdict.issues, text: streamed.text });
+          return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
+        }
+
         await finish("ok", undefined, streamed.text === "" ? null : streamed.text);
         return buildResult(runId, terminalStatus, terminalReason, terminalOutput, metrics(), events, stepRecords, artifacts);
       }
@@ -1253,6 +1303,25 @@ export class AppHarness implements Harness {
             ...attachments.map((attachment): ContentPart => ({ type: "attachment", ref: attachment.id })),
           ];
 
+    // A contract is a request for structure, so ask the provider to constrain
+    // generation when it can — and only then. Providers that cannot are declared
+    // (`Provider.responseFormat`) and simply skip this; the loop's own validation is
+    // what makes the guarantee provider-independent.
+    const contractFormat =
+      input.contract !== undefined &&
+      input.contract.responseFormat !== false &&
+      this.provider.responseFormat?.jsonSchema === true
+        ? ({
+            type: "json_schema",
+            json_schema: {
+              name: input.contract.name ?? "output",
+              schema: input.contract.schema,
+              strict: true,
+            },
+          } as const)
+        : undefined;
+    const responseFormat = input.responseFormat ?? contractFormat;
+
     return {
       model: input.model ?? this.model.default,
       system: plan.segments,
@@ -1262,7 +1331,7 @@ export class AppHarness implements Harness {
       ...(this.blobs === undefined ? {} : { blobs: this.blobs }),
       ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
       ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
-      ...(input.responseFormat === undefined ? {} : { responseFormat: input.responseFormat }),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
       stream: true,
     };
   }
@@ -1622,3 +1691,26 @@ function toResult(
 }
 
 export { estimateTokens };
+
+/**
+ * Validate an answer against a run's contract. Code fences are stripped because models
+ * add them even when told not to — refusing that would spend a repair on punctuation.
+ */
+function checkContract(
+  contract: Contract,
+  text: string,
+): { ok: true; value: unknown } | { ok: false; issues: ValidationIssue[] } {
+  const stripped = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```$/, "")
+    .trim();
+  let value: unknown;
+  try {
+    value = JSON.parse(stripped);
+  } catch {
+    return { ok: false, issues: [{ path: "$", message: "the answer is not JSON" }] };
+  }
+  const issues = validateAgainstSchema(contract.schema, value);
+  return issues.length === 0 ? { ok: true, value } : { ok: false, issues };
+}

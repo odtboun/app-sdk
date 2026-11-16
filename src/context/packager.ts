@@ -187,6 +187,18 @@ function buildTail(ctx: AppContext, input: RunInput, notes: Readonly<Record<stri
   const request = typeof input.input === "string" ? normalizeText(input.input) : canonicalJson(input.input);
   parts.push(section("Request", request));
 
+  if (input.contract !== undefined) {
+    // Tail, not prefix: a contract can vary per request, and one that varies in the
+    // cached block would make every user's prefix unique. The loop validates against
+    // this same schema, so the statement and the check cannot drift.
+    parts.push(
+      section(
+        `Contract: ${input.contract.name ?? "output"}`,
+        `Return one JSON object matching this JSON Schema. No prose, no code fence.\n\n${canonicalJson(input.contract.schema)}`,
+      ),
+    );
+  }
+
   for (const artifact of input.artifacts ?? []) {
     parts.push(section(`Artifact: ${artifact.name}`, normalizeText(artifact.text)));
   }

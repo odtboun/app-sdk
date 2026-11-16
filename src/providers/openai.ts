@@ -94,6 +94,7 @@ export function openAICompatibleProvider(options: OpenAICompatibleOptions): Prov
     defaultModel,
     pricing,
     media: OPENAI_MEDIA,
+    responseFormat: { jsonObject: true, jsonSchema: true },
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
       // Built before the fetch on purpose: an unsupported modality or a missing

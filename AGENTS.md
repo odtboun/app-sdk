@@ -92,6 +92,8 @@ docs/DEPLOY.md            host rules: long-lived process, writable disk, and the
 | One copy of each schema: a stale handler copy is ignored, the declaration wins | `harness.test.ts` |
 | A tool's user comes from its own run, never from module state | `harness.test.ts` (interleaved runs) |
 | A receipt is absent when unreported, never zero | `harness.test.ts` |
+| A contract is tail-only (prefix hash unchanged) and costs one repair, never a loop | `contract.test.ts` |
+| A provider that cannot honour `response_format` refuses instead of dropping it | `contract.test.ts` |
 | A vendor with different field names needs config, not code | `bindings.test.ts` (made-up binding) |
 | A binding with no credential fails before any request | `bindings.test.ts` |
 | `harness.invoke` is journaled once; a resume does not pay twice | `bindings.test.ts` |

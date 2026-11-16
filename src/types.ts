@@ -327,6 +327,36 @@ export interface ToolSchema {
   hot?: boolean;
 }
 
+/**
+ * `json_object` asks for parseable JSON and says nothing about its shape. `json_schema`
+ * asks the provider to constrain generation to a schema, which is strictly better where
+ * it exists — and silently absent from some providers, so the capability is declared on
+ * the provider and checked before the request.
+ */
+export type ResponseFormat =
+  | { type: "json_object" }
+  | {
+      type: "json_schema";
+      json_schema: { name: string; schema: Record<string, unknown>; strict?: boolean };
+    };
+
+export interface Contract {
+  /** The shape the answer must have. Same subset as tool schemas: fails closed. */
+  schema: Record<string, unknown>;
+  /** Name reported to providers that require one. Default `"output"`. */
+  name?: string;
+  /**
+   * Extra model calls allowed to fix an invalid answer. `0` or `1`; default `1`.
+   * More than one is a loop that spends money to avoid a schema you could state better.
+   */
+  repair?: 0 | 1;
+  /**
+   * Ask the provider to constrain generation too, when it can (`json_schema`).
+   * Default `true`. Set `false` to measure how much the provider helps.
+   */
+  responseFormat?: boolean;
+}
+
 export interface ChatRequest {
   model: string;
   /** Cache segments, in order. Concatenating them yields the system prompt. */
@@ -335,7 +365,7 @@ export interface ChatRequest {
   tools?: ToolSchema[];
   temperature?: number;
   maxTokens?: number;
-  responseFormat?: { type: "json_object" };
+  responseFormat?: ResponseFormat;
   /**
    * The attachments this request's content parts may reference. Metadata only:
    * an adapter resolves `ref` → attachment → native part, and reads the bytes
@@ -402,6 +432,12 @@ export interface Pricing {
 }
 
 export interface Provider {
+  /**
+   * Which `responseFormat` this adapter can actually send. Declared rather than
+   * discovered: an adapter that ignores a field the caller set is the bug, so the
+   * harness refuses the request instead.
+   */
+  responseFormat?: { jsonObject: boolean; jsonSchema: boolean };
   name: string;
   /** Used when neither the run nor the app context names a model. */
   defaultModel?: string;
@@ -627,11 +663,16 @@ export interface RunInput {
    * block per attachment is appended to the tail, after the request.
    */
   attachments?: Attachment[];
+  /**
+   * A JSON Schema the answer must satisfy. Stated in the tail, validated after the
+   * step, repaired at most once, then failed closed (`contract_invalid`).
+   */
+  contract?: Contract;
   budget?: Budget;
   model?: string;
   /** Resume a journaled run. Everything already committed is replayed, not repeated. */
   runId?: string;
-  responseFormat?: { type: "json_object" };
+  responseFormat?: ResponseFormat;
   temperature?: number;
   maxTokens?: number;
 }

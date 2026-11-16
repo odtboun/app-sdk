@@ -91,8 +91,18 @@ export function anthropicProvider(options: AnthropicOptions): Provider {
     defaultModel,
     pricing,
     media: ANTHROPIC_MEDIA,
+    // No response_format on the Messages API: better to refuse than to send a request
+    // that silently drops what the caller asked for.
+    responseFormat: { jsonObject: false, jsonSchema: false },
 
     async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
+      if (req.responseFormat !== undefined) {
+        throw new HarnessError(
+          "schema_unsupported",
+          `anthropic has no response_format on the Messages API, so ${req.responseFormat.type} would have been dropped silently. Use \`contract\` on the run instead — the loop states the schema and validates the answer — or a provider that supports it.`,
+          { provider: "anthropic", requested: req.responseFormat.type },
+        );
+      }
       // Mapping happens before the fetch: an audio or video part is a typed
       // `media_unsupported` here, never a 400 after the request was paid for.
       const messages = await toAnthropicMessages(req.messages, req, "anthropic");
