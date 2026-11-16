@@ -47,30 +47,66 @@ asserts the effect count afterwards.
 **3. Nobody can say what a run cost.** Token counts, cache reads, TTFT and money are journaled per
 step, in integer micro-dollars, and reported as a metrics line — the same numbers the benchmark reads.
 
-## In your own backend
+## Two ways to run it
+
+| | **With the leftspin runtime** (recommended if you have no backend) | **Without it** — your own Node service |
+|---|---|---|
+| You write | nothing backend-shaped; the runtime *is* the backend | ~90 lines, see `examples/server/` |
+| Durability, isolation, quotas, metering | included and tested | the journal is local SQLite; isolation is your user id |
+| Tool calls (the model calling your API) | not yet | yes — that is what the harness is for |
+
+Both use the same `leftspin/` directory and the same prefix-cache design, so this is a
+deployment choice, not a rewrite.
+
+### Without a runtime: your own service
+
+`examples/server/server.mjs` is the whole thing, runnable, no framework and no dependencies:
+SSE with correct framing and buffering headers, an abort when the app disconnects, a user id
+from a header, a journal on disk, and S3 blobs when a bucket is configured.
+
+```bash
+node examples/server/server.mjs          # :8080, mock provider, no key needed
+curl -N -X POST localhost:8080/chat \
+  -H 'x-user-id: user-42' -H 'content-type: application/json' \
+  -d '{"message":"find me a red kettle"}'
+```
+
+```
+event: delta
+data: {"text":"Based "}
+
+event: delta
+data: {"text":"on the"}
+
+event: done
+data: {"runId":"a767fa1e-…","status":"ok","costUsd":0.000015,"steps":1,…}
+```
+
+The shape to copy into your own backend — the library does the rest:
 
 ```ts
 import { createHarness, openAICompatibleProvider, sqliteStore } from "app-harness";
-import config from "./leftspin.config.ts";
 
 const harness = await createHarness({
-  context: "./leftspin",                            // your prompt, tools and evals, in git
+  context: "./leftspin",                     // prompt, tool declarations and evals, in git
   provider: openAICompatibleProvider({ apiKey: process.env.OPENAI_API_KEY! }),
-  tools: config.tools,                              // your handlers
-  store: sqliteStore({ path: "./leftspin/data/journal.db" }),
+  tools,                                     // handlers: behaviour only, the YAML is the schema
+  store: sqliteStore({ path: "/data/journal.db" }),
 });
 
-app.post("/chat", async (req, res) => {
-  const result = await harness.run(
-    { input: req.body.message, user: { id: req.user.id } },
-    { onEvent: (event) => event.t === "text.delta" && res.write(event.text) },
-  );
-  res.end(JSON.stringify({ runId: result.runId, cost: result.metrics.costUsd }));
-});
+const abort = new AbortController();
+req.on("close", () => abort.abort());        // stop spending when the app goes away
+
+const result = await harness.run(
+  { input: message, user: { id: verifiedUserId } },
+  { signal: abort.signal, onEvent: (e) => e.t === "text.delta" && send("delta", e.text) },
+);
 ```
 
-Swap `openAICompatibleProvider` for `anthropicProvider` and nothing else moves. Point it at a runtime
-with `createRemoteHarness` and nothing else moves either — that is the whole migration story.
+**Read [`docs/DEPLOY.md`](docs/DEPLOY.md) before choosing a host.** The one rule: the journal
+needs a long-lived process with a writable disk. A serverless function keeps it in `/tmp`, so
+resume and exactly-once quietly stop being true while everything still appears to work.
+`examples/booking/run.ts` is the same harness as a CLI, if you want to see the loop without HTTP.
 
 ## What this guarantees, and what proves it
 

@@ -58,12 +58,15 @@ src/store/*.ts            the journal (memory + SQLite, WAL)
 src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
 src/media/*.ts            attachments, capability matrix, PNG/WAV/GIF writers, mock + Fal providers
 src/media/bindings.ts     ModelBinding: one executor for any model, sync|queue, field map, result paths
+src/media/s3.ts           S3/R2/MinIO blob store, SigV4 by hand (verified against MinIO)
 src/remote/client.ts      the same Harness interface against a runtime
 src/eval/*.ts             evals and the benchmark
 src/cli.ts                init / run / dev / eval / bench / describe / config / push / call
 test/crash.test.ts        real process death — the most important test in the repo
 test/providers.test.ts    real sockets, SSE written in 7-byte slices
 test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
+examples/server/          the reference backend: SSE framing, abort, user id, journal, S3 blobs
+docs/DEPLOY.md            host rules: long-lived process, writable disk, and the serverless trap
 ```
 
 ## Invariants with tests (do not break these)

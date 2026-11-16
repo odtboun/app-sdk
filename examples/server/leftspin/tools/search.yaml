@@ -1,0 +1,12 @@
+name: search
+description: Search the catalogue for a product
+mode: idempotent
+hot: true
+schema:
+  type: object
+  properties:
+    query:
+      type: string
+      description: what the user is looking for
+  required: [query]
+  additionalProperties: false

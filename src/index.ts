@@ -95,6 +95,7 @@ export {
   type MemoryBlobStore,
   type DirectoryBlobStore,
 } from "./media/blobs.ts";
+export { s3BlobStore, type S3Options } from "./media/s3.ts";
 export {
   MEDIA_TOOLS,
   VIDEO_DESCRIBE,

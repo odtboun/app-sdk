@@ -36,6 +36,18 @@ jobs:
           # Offline proof that the context hashes the same way when packaged for a
           # runtime as it does locally: --dry-run prints the spec and opens no socket.
           node "$GITHUB_WORKSPACE/dist/cli.js" push --dry-run
+      - name: the example backend boots, streams SSE, and stops
+        run: |
+          node examples/server/server.mjs &
+          pid=$!
+          for _ in $(seq 1 40); do curl -sf localhost:8080/health >/dev/null 2>&1 && break; sleep 0.25; done
+          out="$(curl -sN -m 30 -X POST localhost:8080/chat \
+            -H 'x-user-id: ci' -H 'content-type: application/json' \
+            -d '{"message":"find me a red kettle"}')"
+          echo "$out"
+          kill "$pid" 2>/dev/null || true
+          echo "$out" | grep -q 'event: delta'
+          echo "$out" | grep -q 'event: done'
       - name: package is small enough to actually get installed
         run: |
           size=$(npm pack --dry-run --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log(j[0].size)})")
