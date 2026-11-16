@@ -878,3 +878,22 @@ test("a price table where an object was expected is refused before any spend", a
     /pricing\.outputPerMTok/,
   );
 });
+
+test("a step record names the tool calls it asked for — no event archaeology", async () => {
+  const { harness } = await harnessWith([{ toolCalls: [{ name: "search", args: { q: "lisbon" } }] }, { text: "done" }]);
+  const result = await harness.run({ input: "find lisbon" });
+  const first = result.steps[0];
+  assert.equal(first?.toolCalls?.length, 1);
+  assert.equal(first?.toolCalls?.[0]?.name, "search");
+  assert.deepEqual(first?.toolCalls?.[0]?.args, { q: "lisbon" }, "args are parsed, not a JSON string");
+  assert.equal(result.steps[1]?.toolCalls, undefined, "a step with no calls has no field");
+});
+
+test("a retry with a new runId can name the run it continues", async () => {
+  const store = memoryStore();
+  const { harness } = await harnessWith([{ text: "done" }], { store });
+  await harness.run({ input: "first", runId: "run-a" });
+  await harness.run({ input: "second", runId: "run-b", parentRunId: "run-a" });
+  const record = await store.getRun("run-b");
+  assert.equal(record?.init.parentRunId, "run-a");
+});

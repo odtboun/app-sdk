@@ -524,6 +524,12 @@ export interface StepRecord {
   providerCostMicroUsd?: number;
   /** Reasoning tokens billed inside `tokensOut`, when the provider reports them. */
   reasoningTokens?: number;
+  /**
+   * The tool calls this step asked for, parsed. Recorded because a consumer asking
+   * "what did the model do with this money?" should not have to re-derive it from the
+   * event stream, and because a resumed run rebuilds the turn from the record.
+   */
+  toolCalls?: Array<{ id: string; name: string; args: unknown }>;
   ttftMs: number | null;
   durationMs: number;
   finishReason: string | null;
@@ -668,6 +674,12 @@ export interface RunInput {
    * step, repaired at most once, then failed closed (`contract_invalid`).
    */
   contract?: Contract;
+  /**
+   * The run this one continues, when a caller retries with a NEW runId instead of
+   * resuming. A resume keeps the same runId; this exists for the retry-as-new-run shape,
+   * so a journal can be walked backwards from a failure to its predecessor.
+   */
+  parentRunId?: string;
   budget?: Budget;
   model?: string;
   /** Resume a journaled run. Everything already committed is replayed, not repeated. */

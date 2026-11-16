@@ -179,6 +179,45 @@ policy:                     # becomes a canonical-JSON block in the prefix
 You are the booking assistant inside Boarding Pass…
 ```
 
+### Or in code, when the app context is not a directory
+
+A directory is the recommended shape — it is reviewable, diffable, and `configHash` is a git SHA.
+It is not the only one: `defineAppContext` builds the same object in memory, which is what a test
+does, and what a server does when its tools are constructed rather than declared.
+
+```ts
+import { createHarness, defineAppContext, memoryStore, openAICompatibleProvider } from "app-harness";
+
+const harness = await createHarness({
+  context: defineAppContext({
+    systemPrompt: "You triage support tickets. Answer in the customer's language.",
+    policy: { guardrails: ["Never promise a refund"] },
+  }),
+  provider: openAICompatibleProvider({ apiKey: process.env.OPENAI_API_KEY! }),
+  tools: [
+    {
+      name: "lookup_order",
+      description: "Find an order by its id.",
+      schema: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      async run(args, ctx) {
+        return db.orders.find({ id: (args as { id: string }).id, userId: ctx.user?.id });
+      },
+    },
+  ],
+  store: memoryStore(),        // sqliteStore({ path }) when it must survive a restart
+});
+```
+
+Two rules carry over: `description` and `schema` are required on a programmatic tool (there is no
+YAML to read them from), and `mode` still defaults to `idempotent` — say `reconcilable` or
+`unreconcilable` explicitly for anything that moves money or sends a message. `loadAppContext(dir)`
+is exported too, if you want a directory in a test but a different provider per test.
+
 ## Tools and the three modes of a side effect
 
 A declaration is what the model sees; a handler is what runs. There is exactly one schema in the
@@ -298,6 +337,13 @@ Accepting both spellings changed the same measurement from **2 calls, 1.49× the
 
 `shape` (`extract | media | converse | plan | research | transact | ui | batch`) is recorded so cost and
 latency can be attributed per workload later, without the loop special-casing any vertical.
+
+Every step in `result.steps` (and in the journal) carries the tool calls it asked for — parsed, not
+a JSON string — so "what did this step want?" is a field and not an archaeology exercise:
+
+```ts
+result.steps[0]?.toolCalls;   // [{ id, name: "search_flights", args: { from: "IST", to: "LIS" } }]
+```
 
 `costUsd` is **our estimate** from a price table; `providerCostUsd` is **the receipt** from the provider
 (OpenRouter returns one, and it differs the moment a router sends the request to a different vendor).

@@ -508,6 +508,7 @@ export class AppHarness implements Harness {
         model: this.model.default,
         startedAt: this.now(),
         configHash: this.context.configHash,
+        ...(input.parentRunId === undefined ? {} : { parentRunId: input.parentRunId }),
       });
       emit({
         t: "run.start",
@@ -625,6 +626,16 @@ export class AppHarness implements Harness {
       totals.ttftMs ??= ttft;
 
       const calls = [...streamed.calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+      // Recorded on the step, not only in the event stream: "what did this step ask
+      // for?" is the first question anyone asks of a journal after an incident.
+      const stepToolCalls =
+        calls.length === 0
+          ? undefined
+          : calls.map((call) => ({
+              id: call.id ?? "",
+              name: call.name ?? "",
+              args: parseArgsLenient(call.args),
+            }));
 
       if (calls.length === 0) {
         accumulate(totals, stepCost, usage, stepProviderCostUsd, stepReasoningTokens);
@@ -638,6 +649,7 @@ export class AppHarness implements Harness {
           cacheReadTokens: usage.cacheRead,
           cacheWriteTokens: usage.cacheWrite,
           costMicroUsd: stepCost,
+          ...(stepToolCalls === undefined ? {} : { toolCalls: stepToolCalls }),
           ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
           ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
           ttftMs: ttft,
@@ -723,6 +735,7 @@ export class AppHarness implements Harness {
             cacheReadTokens: usage.cacheRead,
             cacheWriteTokens: usage.cacheWrite,
             costMicroUsd: stepCost,
+            ...(stepToolCalls === undefined ? {} : { toolCalls: stepToolCalls }),
             ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
             ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
             ttftMs: ttft,
@@ -877,6 +890,7 @@ export class AppHarness implements Harness {
         cacheReadTokens: usage.cacheRead,
         cacheWriteTokens: usage.cacheWrite,
         costMicroUsd: stepCost,
+        ...(stepToolCalls === undefined ? {} : { toolCalls: stepToolCalls }),
         ...(stepProviderCostUsd === undefined ? {} : { providerCostMicroUsd: Math.round(stepProviderCostUsd * 1_000_000) }),
         ...(stepReasoningTokens === undefined ? {} : { reasoningTokens: stepReasoningTokens }),
         ttftMs: ttft,
@@ -1776,4 +1790,13 @@ function checkContract(
   }
   const issues = validateAgainstSchema(contract.schema, value);
   return issues.length === 0 ? { ok: true, value } : { ok: false, issues };
+}
+
+/** The model's arguments, parsed if they parse: a record keeps what was asked, not a string. */
+function parseArgsLenient(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
 }

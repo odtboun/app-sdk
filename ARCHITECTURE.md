@@ -159,6 +159,22 @@ fencing and a shared journal, which is a different product with a different fail
 | Plugins / tool marketplace | the maintenance bill without the community | nowhere in v1 |
 | Retries of a whole run | the journal, not a supervisor, decides what to redo | the caller: `run({ runId })` |
 
+## 9a. Refused on purpose, with the reason on the record
+
+These came back from a real integration as requests, and they are declined rather than
+queued. Each one is a design decision with a cost, not a missing feature:
+
+| Asked for | Why not | What to do instead |
+|---|---|---|
+| A second event vocabulary inside the loop (e.g. `reasoning` / `usage` events alongside the existing ones) | two vocabularies drift, and every consumer has to handle both; the `Event` union is the contract a UI streams | put provider-specific payloads on the existing event that owns them (`usage` on the usage chunk, receipts on `metrics.providerCostUsd`) |
+| `RunInput.tools` — a tool registry per run | a tool set that varies per request makes the prefix vary per request, which is the cache bug this package exists to prevent; it also makes two runs' journals incomparable | register tools once at construction; one harness per app is the shape |
+| A cross-run trace store / an aggregation service in the library | that is a backend, with retention, indexes and an operator; shipping a half of one is worse than shipping none | the journal is a table; query it (see `docs/BENCH.md` for the two queries that matter) |
+| "One journal per user" as a supported pattern | it multiplies files, breaks budget and quota accounting, and makes the safety of a side effect depend on a filename | one harness, many users: `ctx.user` is on every tool context, and isolation is the caller's identifier |
+
+The pattern behind all four: this package owns the loop and the journal, and refuses to own
+a *second* copy of anything the platform already owns — tool registries, trace stores,
+tenant routers. A second copy is where the two silently disagree.
+
 ## 10. Deviations from `docs/APP_HARNESS_PLAN.md`
 
 The plan is the spec this was built against. Where the implementation differs, here is why and what

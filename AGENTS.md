@@ -67,6 +67,8 @@ test/providers.test.ts    real sockets, SSE written in 7-byte slices
 test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
 examples/server/          the reference backend: SSE framing, abort, user id, journal, S3 blobs
 examples/crash-resume/    SIGKILL inside a tool, then resume: one charge (see its README)
+docs/BENCH.md             how to measure a prefix cache live, and what the bench cannot see
+docs/PUBLISHING.md        the publish checklist (npm name, tarball, licence, smoke test)
 docs/DEPLOY.md            host rules: long-lived process, writable disk, and the serverless trap
 ```
 
