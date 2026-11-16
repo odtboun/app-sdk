@@ -13,3 +13,4 @@ examples/booking/leftspin/data/journal.db
 examples/server/data/
 # the crash demo writes its journal and its "card processor" here
 examples/crash-resume/data/
+*.tgz
