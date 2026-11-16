@@ -33,7 +33,24 @@ import type {
  * a write per step.
  */
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
+
+/**
+ * Forward-only migrations, keyed by the version they produce. A journal is somebody's
+ * production record; it is upgraded in place and never rewritten, and an older binary
+ * refuses to open a newer journal rather than reading half of it.
+ *
+ * Adding this (schema 2 = the step's provider receipt, reasoning tokens and tool calls)
+ * is also what makes `npm i app-package@latest` safe for a journal on disk.
+ */
+const MIGRATIONS: Record<number, string[]> = {
+  2: [
+    "alter table steps add column provider_cost_micro_usd integer",
+    "alter table steps add column reasoning_tokens integer",
+    "alter table steps add column tool_calls text",
+    "alter table runs add column harness_version text",
+  ],
+};
 
 const SCHEMA = `
 create table if not exists runs (
@@ -54,7 +71,8 @@ create table if not exists runs (
   reason            text,
   output            text,
   ended_at          integer,
-  wire_bytes        text
+  wire_bytes        text,
+  harness_version   text
 );
 
 create table if not exists events (
@@ -107,6 +125,9 @@ create table if not exists steps (
   finish_reason      text,
   text               text,
   text_hash          text,
+  provider_cost_micro_usd integer,
+  reasoning_tokens   integer,
+  tool_calls         text,
   primary key (run_id, step)
 );
 
@@ -143,13 +164,42 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
   db.exec("pragma busy_timeout = 5000");
   db.exec("pragma foreign_keys = on");
 
-  const version = (db.prepare("pragma user_version").get() as Row | undefined)?.["user_version"];
-  if (typeof version === "number" && version > SCHEMA_VERSION) {
+  const stored = (db.prepare("pragma user_version").get() as Row | undefined)?.["user_version"];
+  const version = typeof stored === "number" ? stored : 0;
+  if (version > SCHEMA_VERSION) {
     throw new HarnessError(
       "store_error",
-      `journal at ${path} was written by a newer version (schema ${String(version)} > ${String(SCHEMA_VERSION)})`,
-      { path, version },
+      `journal at ${path} was written by a newer version of this package (journal schema ${String(version)} > ${String(SCHEMA_VERSION)}). Upgrade the package, or point at a different journal; downgrading the package does not downgrade the file.`,
+      { path, version, supported: SCHEMA_VERSION },
     );
+  }
+  if (version > 0 && version < SCHEMA_VERSION) {
+    // In place, one transaction per step, in order. `create table if not exists` above
+    // means a v0 file (a fresh database) never reaches this branch.
+    for (let next = version + 1; next <= SCHEMA_VERSION; next += 1) {
+      const statements = MIGRATIONS[next];
+      if (statements === undefined) {
+        throw new HarnessError("store_error", `no migration from journal schema ${String(next - 1)} to ${String(next)}`, { path });
+      }
+      db.exec("begin immediate");
+      try {
+        for (const statement of statements) db.exec(statement);
+        db.exec(`pragma user_version = ${String(next)}`);
+        db.exec("commit");
+      } catch (e) {
+        try {
+          db.exec("rollback");
+        } catch {
+          // already rolled back
+        }
+        throw new HarnessError(
+          "store_error",
+          `cannot upgrade the journal at ${path} from schema ${String(next - 1)} to ${String(next)}: ${(e as Error).message}`,
+          { path, from: next - 1, to: next },
+          { cause: e },
+        );
+      }
+    }
   }
   db.exec(SCHEMA);
   db.exec(`pragma user_version = ${String(SCHEMA_VERSION)}`);
@@ -181,8 +231,9 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
     async createRun(init: RunInit) {
       db.prepare(
         `insert into runs (run_id, app_id, user_id, shape, trigger, input_hash, app_prefix_hash,
-                           user_block_hash, prefix_tokens_est, model, started_at, parent_run_id, config_hash)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                           user_block_hash, prefix_tokens_est, model, started_at, parent_run_id, config_hash,
+                           harness_version)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict (run_id) do nothing`,
       ).run(
         init.runId,
@@ -198,6 +249,7 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
         init.startedAt,
         init.parentRunId ?? null,
         init.configHash ?? null,
+        init.harnessVersion ?? null,
       );
     },
 
@@ -254,15 +306,18 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
       db.prepare(
         `insert into steps (run_id, step, model, tokens_in, tokens_out, cache_read_tokens,
                             cache_write_tokens, cost_micro_usd, ttft_ms, duration_ms, finish_reason,
-                            text, text_hash)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            text, text_hash, provider_cost_micro_usd, reasoning_tokens, tool_calls)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict (run_id, step) do update set
            model = excluded.model, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out,
            cache_read_tokens = excluded.cache_read_tokens,
            cache_write_tokens = excluded.cache_write_tokens,
            cost_micro_usd = excluded.cost_micro_usd, ttft_ms = excluded.ttft_ms,
            duration_ms = excluded.duration_ms, finish_reason = excluded.finish_reason,
-           text = excluded.text, text_hash = excluded.text_hash`,
+           text = excluded.text, text_hash = excluded.text_hash,
+           provider_cost_micro_usd = excluded.provider_cost_micro_usd,
+           reasoning_tokens = excluded.reasoning_tokens,
+           tool_calls = excluded.tool_calls`,
       ).run(
         step.runId,
         step.step,
@@ -277,6 +332,9 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
         step.finishReason,
         step.text ?? null,
         step.textHash ?? null,
+        step.providerCostMicroUsd ?? null,
+        step.reasoningTokens ?? null,
+        step.toolCalls === undefined ? null : JSON.stringify(step.toolCalls),
       );
     },
 
@@ -308,6 +366,9 @@ export function sqliteStore(options: SqliteStoreOptions): Store & { db: Database
           model: String(run["model"]),
           startedAt: Number(run["started_at"]),
           ...(run["parent_run_id"] === null ? {} : { parentRunId: String(run["parent_run_id"]) }),
+          ...(run["harness_version"] === null || run["harness_version"] === undefined
+            ? {}
+            : { harnessVersion: String(run["harness_version"]) }),
           ...(run["config_hash"] === null ? {} : { configHash: String(run["config_hash"]) }),
         },
         status: run["status"] === null ? null : (String(run["status"]) as RunStatus),
@@ -387,6 +448,15 @@ function toStep(row: Row): StepRecord {
     finishReason: row["finish_reason"] === null ? null : String(row["finish_reason"]),
     ...(row["text"] === null ? {} : { text: String(row["text"]) }),
     ...(row["text_hash"] === null ? {} : { textHash: String(row["text_hash"]) }),
+    ...(row["provider_cost_micro_usd"] === null || row["provider_cost_micro_usd"] === undefined
+      ? {}
+      : { providerCostMicroUsd: Number(row["provider_cost_micro_usd"]) }),
+    ...(row["reasoning_tokens"] === null || row["reasoning_tokens"] === undefined
+      ? {}
+      : { reasoningTokens: Number(row["reasoning_tokens"]) }),
+    ...(row["tool_calls"] === null || row["tool_calls"] === undefined
+      ? {}
+      : { toolCalls: parseJson(row["tool_calls"]) as NonNullable<StepRecord["toolCalls"]> }),
   };
 }
 

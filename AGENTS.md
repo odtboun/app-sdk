@@ -69,6 +69,8 @@ examples/server/          the reference backend: SSE framing, abort, user id, jo
 examples/crash-resume/    SIGKILL inside a tool, then resume: one charge (see its README)
 docs/BENCH.md             how to measure a prefix cache live, and what the bench cannot see
 docs/PUBLISHING.md        the publish checklist (npm name, tarball, licence, smoke test)
+docs/UPGRADING.md         what an upgrade touches: package, journal schema, packing, runtime
+CHANGELOG.md              one entry per release; say 'journal schema' and 'packing' when they move
 docs/DEPLOY.md            host rules: long-lived process, writable disk, and the serverless trap
 ```
 

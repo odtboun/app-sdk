@@ -53,8 +53,8 @@ import type {
   Tool,
 } from "./types.ts";
 import { sha256Hex } from "./util/canonical.ts";
+import { VERSION } from "./version.ts";
 
-const VERSION = "0.1.0";
 
 const HELP = `App Harness — a byte-stable-prefix tool loop for mobile AI features
 
@@ -192,6 +192,10 @@ function parseArgs(argv: string[]): Args {
     }
     if (arg === "--live") {
       set("live", "true");
+      continue;
+    }
+    if (arg === "--version") {
+      set("version", "true");
       continue;
     }
     if (arg.startsWith("--")) {
@@ -1110,12 +1114,12 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  if (args.flags.has("help") || args.command === "help") {
-    process.stdout.write(HELP);
+  if (args.command === "version" || args.command === "--version" || args.flags.has("version")) {
+    process.stdout.write(`${VERSION}\n`);
     return 0;
   }
-  if (args.command === "version" || args.command === "--version") {
-    process.stdout.write(`${VERSION}\n`);
+  if (args.flags.has("help") || args.command === "help") {
+    process.stdout.write(HELP);
     return 0;
   }
 

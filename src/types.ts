@@ -471,6 +471,11 @@ export interface RunInit {
   startedAt: number;
   /** Set when a trimmed or re-packaged run continues an earlier one (O-lineage). */
   parentRunId?: string;
+  /**
+   * The package version that wrote the run. Recorded so "which build produced this?"
+   * survives an upgrade — the question you always ask first when old runs behave oddly.
+   */
+  harnessVersion?: string;
   /** sha256 of the app context files, so a prompt edit is attributable. */
   configHash?: string;
 }

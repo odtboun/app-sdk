@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { loadAppContext } from "../context/appcontext.ts";
 import { buildCachePlan } from "../context/packager.ts";
+import { VERSION } from "../version.ts";
 import { HarnessError, isHarnessError } from "../errors.ts";
 import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
 import {
@@ -509,6 +510,7 @@ export class AppHarness implements Harness {
         startedAt: this.now(),
         configHash: this.context.configHash,
         ...(input.parentRunId === undefined ? {} : { parentRunId: input.parentRunId }),
+        harnessVersion: VERSION,
       });
       emit({
         t: "run.start",

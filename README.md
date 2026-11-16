@@ -25,6 +25,12 @@ run 100ad64c → ok
 That is a real run through the real loop with the mock provider: a tool round, a journal on disk, a
 cost line. Add `OPENAI_API_KEY=sk-…` and the same command runs against a real model.
 
+**Upgrading later** is `npm i app-harness@latest` and a restart: the journal on disk is migrated in
+place when it is opened, old rows keep reading, and a downgrade is refused rather than guessed at.
+[`CHANGELOG.md`](CHANGELOG.md) says which releases touch the journal schema and which touch packing;
+[docs/UPGRADING.md](docs/UPGRADING.md) has the backup line, the rollback story, and what to do when you
+also run the runtime. `app-harness --version` prints what you are on.
+
 ---
 
 ## Why this exists

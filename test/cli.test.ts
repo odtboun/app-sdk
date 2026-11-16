@@ -273,3 +273,15 @@ test("push parses --api/--app/--secret-key as values, not as booleans", async ()
     assert.match(stderr, /push_failed|fetch failed/i);
   });
 });
+
+test("--version prints the manifest version, not the help text", async () => {
+  // `--version` leaves the command at its default, which is "help"; that ordering bug
+  // made the flag print the banner for as long as the flag existed.
+  const dir = await mkdtemp(join(tmpdir(), "leftspin-ver-"));
+  const pkg = JSON.parse(await readFile(join(fileURLToPath(new URL("..", import.meta.url)), "package.json"), "utf8")) as { version: string };
+  const long = spawnSync(process.execPath, [CLI, "--version"], { cwd: dir, encoding: "utf8" });
+  assert.equal(long.stdout.trim(), pkg.version);
+  const short = spawnSync(process.execPath, [CLI, "version"], { cwd: dir, encoding: "utf8" });
+  assert.equal(short.stdout.trim(), pkg.version);
+  await rm(dir, { recursive: true, force: true });
+});

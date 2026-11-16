@@ -16,8 +16,15 @@ If it now exists, stop and pick a name — do not publish under a name you do no
 `package.json` version is what the registry keeps forever; a version cannot be unpublished
 after 72 hours. For the first public release:
 
-- `0.1.0` — the API is honest about being pre-1.0. Breaking changes are allowed in `0.x` and
-  are listed in `CHANGELOG.md` (create it on the first release, one line per change).
+- `0.2.0` is the current version; the API is honest about being pre-1.0. Breaking changes are
+  allowed in `0.x` and are listed in `CHANGELOG.md`.
+- **A release that changes what the journal stores bumps `SCHEMA_VERSION` in
+  `src/store/sqlite.ts`, adds an entry to `MIGRATIONS`, and says so in the changelog.** A release
+  that changes the packed prefix says **packing** in the changelog, because the runtime has to
+  move with it (`docs/UPGRADING.md` §4). These two lines are what a consumer reads before
+  upgrading; a release note without them is incomplete.
+- The version is read from `package.json` at runtime (`src/version.ts`), so `app-harness --version`
+  and `runs.harness_version` cannot drift from the manifest. Never type a version literal.
 - Never reuse a version number, even locally: `npm pack` twice with the same version and the
   second `publish` is a `403`.
 
@@ -27,10 +34,11 @@ after 72 hours. For the first public release:
 npm pack --dry-run
 ```
 
-Expect ~67 files and under 200 kB. The `files` field in `package.json` decides this; `src/` is
-shipped (Node runs the `.ts` directly), `test/`, `examples/` and `docs/` are not. A source map
-pointing at a file the package does not ship is dead weight — that is the only reason the size
-ever grew.
+Expect ~69 files and under 200 kB. The `files` field in `package.json` decides this: `dist/`
+(compiled ESM plus `.d.ts`), `README.md`, `LICENSE` and `package.json`. `src/` is **not** shipped —
+consumers never run the TypeScript, they import the build — and neither are `test/`, `examples/`
+or `docs/`. A source map pointing at a file the package does not ship is dead weight; that is the
+only reason the size ever grew.
 
 ```bash
 npm pack                 # writes app-harness-0.1.0.tgz
@@ -64,8 +72,9 @@ this. The rule is in `AGENTS.md`; keep it.
 - `LICENSE` is MIT, 2026, and `package.json` says `"license": "MIT"`.
 - `repository`, `homepage`, `bugs` point at the public repo — update them in the same commit
   that flips the repo from private to public, or the registry links 404.
-- `engines.node` is `>=22.6` (`>=22.18` if handlers stay `.ts`). Do not relax it to make an
-  install work on an older Node; the journal needs `node:sqlite`.
+- `engines.node` is `>=22.6`, because the journal needs `node:sqlite`. (The `>=22.18` floor only
+  applies to the repo's own `.ts` sources — a published install never runs them.) Do not relax it
+  to make an install work on an older Node.
 
 ## 7. Publish, then verify from an empty directory
 
