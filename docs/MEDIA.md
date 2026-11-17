@@ -202,6 +202,22 @@ recorded with the unit the provider bills in:
 | video understanding | `second` of video | 2,000 µ$ per second (Fal lists $0.01 per 5 s) |
 | transcription | `minute` (audio) | 6,000 µ$ per minute |
 | speech synthesis | `kchar` | 15,000 µ$ per 1,000 characters |
+| a custom fal workflow / graph | `job` | 250,000 µ$ per run |
+
+`job` exists because a custom graph bills **per run**, whatever it produces inside it (script,
+then speech, then video). It is how most multi-step media products on fal are built, and the
+first three units cannot express it — `kchar` of the prompt silently undercounted one.
+
+Two numbers, kept apart on purpose:
+
+- **`costMicros`** — our estimate, `unit × quantity` from the binding's `price_micros_per_unit`.
+- **`providerCostUsd`** — the vendor's own receipt, when its response carries one
+  (`usage.cost` or `cost`). On a router or a custom graph the two differ, and only one of them
+  is an invoice. Absent means "the vendor did not say", never `0`.
+
+Because `unit × quantity` is knowable **before** the call, the estimate is also a pre-flight
+check: `invoke({ budget: { maxCostUsd } })` refuses a call whose estimate exceeds the ceiling,
+before the run, the intent or the socket.
 
 Input attachments are not billed by the harness or the runtime — the provider bills them as tokens
 (vision) or seconds (audio) and that already lands in `tokens_in`/`cache_read_tokens` from real usage.
@@ -228,6 +244,14 @@ Input attachments are not billed by the harness or the runtime — the provider 
    resume, never billed twice.
 8. A video is resolved by hook, then by the media provider, then it fails — in that order, and the run
    records which route produced the text.
+9. A queue job's bound is a **deadline in milliseconds**, not an attempt count: attempts × interval
+   stops describing a duration once RTT and backoff enter. Default 600 s.
+10. `wait: false` submits once and journals the vendor's job handle; a later `invoke({ runId })` —
+    in any process — resumes that job and never re-submits it.
+11. `budget` is checked against `unit × quantity` **before** the submit, and the estimate a UI is
+    shown is the same arithmetic as the refusal.
+12. Several inputs go into an array field in the caller's order; more inputs than the field can hold
+    is a load-time-style refusal, never a silent truncation.
 
 ## 11. Not in v1
 
@@ -241,7 +265,49 @@ Input attachments are not billed by the harness or the runtime — the provider 
 
 ---
 
-## 12. Implementation notes (harness v1) — additive, not normative
+## 12. The media loop: polling, submit-and-return, fan-out
+
+Added after the first media integration, because the layer assumed a job that finishes in
+seconds and takes one input. Media jobs take minutes, take several inputs, and cost dollars.
+
+```ts
+// A deadline, not 120 polls. Backs off 1.5× to 5 s; the error names the deadline and the
+// job urls, because the job is usually still running and paying again is the worst answer.
+createHarness({ poll: { maxWaitMs: 600_000 } });
+invoke("video", { prompt, poll: { maxWaitMs: 60_000 } });     // per call
+
+// Submit and return: the run stays open, the journal holds status_url/response_url.
+const { runId, status } = await harness.invoke("video", { prompt, params, wait: false });
+await harness.invoke("video", { prompt, params, runId });      // resume, in any process
+await harness.runStatus(runId);                                // pending | ok | error
+await harness.pending();                                       // everything still out
+
+// Bytes → URL. A phone's photo has no public URL, always.
+createHarness({ upload: falStorage() });                       // initiate + presigned PUT
+
+// Several references, one semantic input.
+fields: { image_url: { name: "image_urls", array: true } }
+invoke("image", { attachments: [ref1, ref2, ref3] });
+
+// One prompt, N media steps, one ceiling, a concurrency cap (default 2).
+await harness.invokeAll("image", { prompt, count: 4, concurrency: 2, budget: { maxCostUsd: 0.2 } });
+
+// Copy the bytes, or do not: 7.3 MB per clip is not a detail.
+createHarness({ download: "lazy" });  await harness.blob(id);
+createHarness({ download: "never" }); // the vendor url, no artifact id
+
+// Units, from the journal — how a media quota is written.
+await harness.usage({ userId, since });
+```
+
+**Partial failure in `invokeAll`**: every item is journaled and billed on its own; the run ends
+`error` with `reason: "media_partial"` when some landed. A third terminal status would hide the
+batch from every caller that checks for `error`.
+
+**A `sync` binding cannot be detached**: its answer *is* the response, so `wait: false` is
+refused with the transport named rather than silently blocking for a minute.
+
+## 13. Implementation notes (harness v1) — additive, not normative
 
 Recorded where §1–§11 left a choice to the implementation. Nothing above changes.
 

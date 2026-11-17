@@ -46,14 +46,23 @@ model you cannot configure.
 | `endpoint` | no | Absolute URL. Absent means `${base_url}/${model}`, where `base_url` comes from the provider's queue/sync root. |
 | `transport` | yes | `sync` (one POST, answer in the response) or `queue` (submit → poll → fetch). Default `queue`. |
 | `auth` | yes | `{header, scheme, env}` — the key is read from the environment at call time and never stored in the binding. |
-| `fields` | yes | Semantic input → request field name. Absent field = that input is not sent. |
+| `fields` | yes | Semantic input → request field name, or `{ "name": "image_urls", "array": true }` when the endpoint takes a list. Absent field = that input is not sent. |
 | `fields.extras` | no | Literal fields merged into every body (model pins, `enable_safety_checker`, language). |
 | `result_paths` | yes | Ordered dotted paths into the response; the first that resolves wins. A list, not a string, because vendors disagree (`{output}` vs `{text}`). |
-| `unit` | yes | `image`, `second`, `minute`, `kchar` — the unit the vendor bills in. |
+| `unit` | yes | `image`, `second`, `minute`, `kchar`, `job` — the unit the vendor bills in. `job` is a custom fal graph, which bills per run. |
 | `price_micros_per_unit` | yes | Integer micro-USD per unit. No float money anywhere. |
 
 `fields` keys are the fixed vocabulary: `prompt`, `video_url`, `image_url`, `audio_url`, `duration`,
-`aspect`, `detailed`. A model that needs something else uses `extras`; if it needs an input *derived*
+`aspect`, `detailed`. Each value is either a field name or the array form:
+
+```json
+"fields": { "prompt": "prompt", "image_url": { "name": "image_urls", "array": true } }
+```
+
+The array form sends every input of that modality, in the caller's order — reference one is the
+subject, the rest are style. Passing five references to a scalar field is refused before the fetch
+(heading says how many would have been dropped) rather than sending the first and silently losing
+four; that is an HTTP 422 *after* the upload and the queue on a real vendor, i.e. money spent. A model that needs something else uses `extras`; if it needs an input *derived*
 from an attachment (a frame index, a language hint), that is a code change and should be a bespoke
 binding, not a clever template.
 
@@ -82,7 +91,22 @@ receives the wrong modality is `media_invalid` **before** any HTTP call.
 
 Both need a **reachable URL** for binary inputs unless the vendor documents inline bytes. The runtime
 mints an HMAC-signed, expiring, read-only artifact URL (`{artifact_id}:{app_id}:{exp}`) and hands that to
-the vendor — never a user JWT, which would leak a session to a third party.
+the vendor — never a user JWT, which would leak a session to a third party. In the library,
+`createHarness({ upload })` is the same seam (`falStorage()` implements fal's two-step
+initiate/PUT); without one, local bytes fail closed before the first fetch.
+
+### 4a. The queue has a deadline, and it can be detached
+
+A queue job is bounded by **wall clock**, not by a poll count: `poll.maxWaitMs`, default 600 s,
+backing off 1.5× to a 5 s ceiling. The old bound was 120 polls × 250 ms ≈ 50 s, and no video model
+on fal finishes in 50 s — every measured video job failed, at 53.7 s, 59.5 s, 71.1 s and 280.1 s.
+The timeout error names the deadline and carries `status_url`/`response_url`, because the job is
+usually still running.
+
+`invoke({ wait: false })` posts the submit, journals the handle, and returns `{ runId, status:
+"pending", job }`. `invoke({ runId })` resumes it — in any process, from the journal — and never
+re-submits. `runStatus(runId)` and `pending()` are the reads. A `sync` binding refuses `wait:
+false`: its answer *is* the response.
 
 ## 5. The invoke contract (runtime)
 

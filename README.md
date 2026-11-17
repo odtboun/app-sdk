@@ -367,6 +367,25 @@ A run that dies without one leaves a client waiting forever, so that invariant h
 
 ## Media: images, audio and video
 
+**Read this first if your app's work is a GPU job.** The speed and cache wins this package
+advertises scale with **model calls per user action** and **tokens per call**. At one call and
+zero tokens — which is every text-to-image, image-edit, video and TTS route — the harness is
+**1.0× on speed**, and the value is different: the journal, the accounting, the cost ceiling,
+and a retry that does not pay twice. Measured on a real media app: vendor time was 96–99% of
+wall clock and our overhead was ~0.1 s, so a 25.1 s baseline became 27.4 s and a 65.9 s
+podcast stayed 65.4 s. That is parity, and parity is the honest ceiling for this workload.
+
+What that value looks like, per route:
+
+| you get | not because of caching, because of |
+|---|---|
+| a 5-minute job that survives app-close and deploys | the journal holds the vendor's job handle (`wait: false`) |
+| "what did this gallery cost?" as one row | one run, N media steps (`invokeAll`) |
+| a mis-set duration cannot cost $4 | the estimate is checked before the submit (`budget`) |
+| a retried request costs nothing | the artifact is journaled under its idempotency key |
+| "20 images and 40 s per user per day" | `usage({ userId })` over the journal |
+| nothing double-charged after a crash | intent before effect, `reconcile` after (`examples/crash-resume/`) |
+
 The normative contract is [`docs/MEDIA.md`](docs/MEDIA.md) — one document, implemented on both sides of
 the harness boundary. Everything below follows from a single rule:
 
@@ -411,6 +430,41 @@ what is on this receipt
 A text-only provider still gets that block, which is the point: it can reason about the attachment's
 existence and shape even when it cannot see the pixels — and a resumed or replayed run shows the same
 thing.
+
+### The media loop, in one screen
+
+```ts
+import { createHarness, falStorage, mockMediaProvider } from "app-harness";
+
+const harness = await createHarness({
+  context: "./leftspin",
+  provider,                                   // the text model, if the app has one
+  mediaBindings: [fluxBinding],               // a table, not an adapter
+  upload: falStorage(),                       // bytes → a URL the vendor can reach
+  download: "lazy",                           // keep the vendor URL; blob(id) fetches later
+  poll: { maxWaitMs: 600_000 },               // a GPU job is minutes, not 50 s
+});
+
+// one job, and it does not hold a request open
+const { runId, status } = await harness.invoke("video", { prompt, params: { duration_sec: 5 }, wait: false });
+
+// later, in another request or another process: the journal has the handle
+const done = await harness.invoke("video", { prompt, params: { duration_sec: 5 }, runId });
+await harness.runStatus(runId);               // pending → ok, with the result
+await harness.pending();                      // everything still out
+
+// a gallery: one run, N steps, one ceiling
+const gallery = await harness.invokeAll("image", { prompt, count: 4, concurrency: 2, budget: { maxCostUsd: 0.20 } });
+gallery.totalCostMicros;                      // one number for four images
+
+// what a call will cost, before it exists
+harness.estimate("video", { prompt, params: { duration_sec: 10 } }).costUsd;   // 4.00
+```
+
+`budget` on an invoke is checked **before** the submit, and the refusal names both numbers.
+`download: "never"` returns only the vendor URL; `"lazy"` returns an artifact id and fetches
+on `blob(id)` — a 5 s Kling clip is 7.3 MB, and copying it for a caller who already has a CDN
+is egress for nothing.
 
 ### Video in: three routes
 

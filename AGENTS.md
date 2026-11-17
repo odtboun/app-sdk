@@ -67,7 +67,7 @@ test/providers.test.ts    real sockets, SSE written in 7-byte slices
 test/media.test.ts        prefix invariant, exact wire parts, PNG/WAV/GIF decoded by hand-written readers
 examples/server/          the reference backend: SSE framing, abort, user id, journal, S3 blobs
 examples/crash-resume/    SIGKILL inside a tool, then resume: one charge (see its README)
-docs/BENCH.md             how to measure a prefix cache live, and what the bench cannot see
+docs/BENCH.md             how to measure a prefix cache live, what it cannot see, and the media parity table
 docs/PUBLISHING.md        the publish checklist (npm name, tarball, licence, smoke test)
 docs/UPGRADING.md         what an upgrade touches: package, journal schema, packing, runtime
 CHANGELOG.md              one entry per release; say 'journal schema' and 'packing' when they move
@@ -99,6 +99,12 @@ docs/DEPLOY.md            host rules: long-lived process, writable disk, and the
 | A receipt is absent when unreported, never zero | `harness.test.ts` |
 | A contract is tail-only (prefix hash unchanged) and costs one repair, never a loop | `contract.test.ts` |
 | A provider that cannot honour `response_format` refuses instead of dropping it | `contract.test.ts` |
+| A queue job is bounded by a wall-clock deadline, never an attempt count | `bindings.test.ts` |
+| `wait: false` journals the vendor handle; a resume in another process never re-submits | `pending.test.ts` |
+| A budget is checked against `unit × quantity` before the submit, with the same arithmetic the estimate prints | `bindings.test.ts` |
+| Several inputs go into an array field in order; a scalar field refuses them | `bindings.test.ts` |
+| `invokeAll` bills and journals per item, and a partial is a run-level `error` | `gallery.test.ts` |
+| One upload per attachment, however many calls use it | `upload.test.ts` |
 | A vendor with different field names needs config, not code | `bindings.test.ts` (made-up binding) |
 | A binding with no credential fails before any request | `bindings.test.ts` |
 | `harness.invoke` is journaled once; a resume does not pay twice | `bindings.test.ts` |

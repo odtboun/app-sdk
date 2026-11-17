@@ -80,6 +80,41 @@ The `-42.1%` in the README is a mock-provider run of this exact bench on the `wa
 fixture, printed there so the shape of the output is visible. It is not a claim about your
 provider. Run `--live` on your own prefix before you put a number in a deck.
 
+## Media: there is nothing to cache, and the measurement says so
+
+A generative-media app has one thing in common with a token app — a durable job — and one thing
+that inverts every number here: **one vendor call, zero tokens**. Prefix caching cannot help,
+because the cache discount applies to input tokens and a GPU job has none.
+
+Measured on a real iOS media app (image generation and editing, short video, podcast audio), paired
+against the Flask + `fal_client` backend it replaced, three generations per route:
+
+| experiment | baseline | harness | verdict |
+|---|---|---|---|
+| image, text only | 25.1 s mean | 27.4 s mean | parity (signed deltas +11.0 / −7.8 / +3.8 s) |
+| image with a reference | 56.3 s / 52.2 s | 57.5 s / 28.3 s | parity, high variance |
+| podcast workflow | 65.9 s median | 65.4 s median | parity |
+| 5 s video (two routes) | vendor workflow broken | 60.4 s / 68.4 s median, 3/3 | harness only |
+
+Vendor time was **96–99% of wall clock**; the harness's own overhead was ~0.1 s. Their prefix was
+196 estimated tokens and produced **0 cache reads**, which is the same floor this document describes
+above: provider caches start around 1k tokens.
+
+So do not run `bench` on a media app and expect a number. Measure what a media app actually spends:
+
+| what | how | why it matters |
+|---|---|---|
+| calls per user action | one, for media — count them anyway | if it is ever two, that is the bug |
+| vendor time vs wall time | `metrics` per step, or the vendor's own job duration | overhead is the only part we control |
+| payload bytes | request body + downloaded result | 7.3 MB per clip is egress, not a rounding error |
+| cost per unit | `costMicros` / `quantity` | the number a pricing page needs |
+| failures by hop | `media_provider_error` detail `hop` | submit/poll/result/download fail for different reasons |
+| wasted work | replayed items in `usage()` | a retry that re-bills is the cost bug to hunt |
+
+The value to measure instead of speed is the one this package can prove: a crashed run does not
+double-charge (`examples/crash-resume/`), a retried gallery pays only for the missing items, and a
+mis-set duration is refused before the submit. Those are assertions, not benchmarks.
+
 ## In production
 
 Every run journals `cacheReadTokens`, `cacheWriteTokens`, `tokensIn`, `prefixTokensEst` and

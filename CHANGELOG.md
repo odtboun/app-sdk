@@ -3,6 +3,53 @@
 Two things in this file matter before an upgrade: **journal schema** and **packing**. Both are
 explained in [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 0.3.0
+
+From the first generative-media integration (an iOS app on fal.ai: image generation and
+editing, short video, podcast audio). Their verdict was that the loop and the journal are
+excellent and that the media layer could not serve a media app's main path. All four
+blockers are fixed here.
+
+**Journal schema 2** — unchanged from 0.2.0. No migration.
+
+**Packing** — unchanged.
+
+Fixed, in the order they cost the integrator time:
+- **A queue job had a ~50 s ceiling** (120 polls × 250 ms) that no video model meets. The
+  bound is now a wall-clock deadline (`poll.maxWaitMs`, default 600 s) with backoff, and both
+  `createHarness({ poll })` and a per-call `invoke({ poll })` reach it — they did not before.
+  Measured failures this fixes: 53.7 s, 59.5 s, 71.1 s and 280.1 s video jobs, and a
+  46–205 s podcast workflow.
+- **No way to submit and return.** `invoke({ wait: false })` journals the vendor's job
+  handle and returns; `invoke({ runId })` resumes it from the journal in any process;
+  `runStatus(runId)` and `pending()` are the reads; the CLI gained `--detach`, `--run` and
+  `pending`.
+- **One attachment, no array fields.** `attachments: Attachment[]` and
+  `fields.image_url: { name: "image_urls", array: true }`. Sending five references to a
+  scalar field is refused, not truncated.
+- **The URL seam was unreachable.** `createHarness({ upload })`, with `falStorage()` shipped:
+  fal's two-step initiate + presigned PUT, memoised per attachment.
+- `budget` now applies to `invoke` and is checked before the submit; `estimate(capability,
+  request)` returns the same arithmetic a UI needs.
+- `download: "always" | "lazy" | "never"` and `blob(id)`: stop copying 7.3 MB per clip into a
+  store the caller never reads.
+- `unit: "job"` for custom fal graphs, and `providerCostUsd` on the invoke result when the
+  vendor returns a receipt.
+- `invokeAll` — one prompt, N media steps, one run, one ceiling, a concurrency cap: the only
+  lever a media app gets, and a retry pays only for the items that failed.
+- `usage({ since, userId })` — units summed from the journal, because quotas are
+  unit-shaped.
+- Transport failures name the hop and preserve `cause` (`submit — fetch failed
+  (UND_ERR_CONNECT_TIMEOUT)`).
+- The mock's video binding is queue-shaped, so submit → pending → resume runs offline and the
+  poll path is under CI.
+
+Docs: the README now says plainly that the speed and cache wins scale with model calls per
+action and tokens per call, and that a media app gets parity on speed and value elsewhere; a
+media section in `docs/BENCH.md` with the measured parity table.
+
+260 tests (was 234).
+
 ## 0.2.0
 
 Everything below came from the first real integration (an iOS app with a local Node backend,
