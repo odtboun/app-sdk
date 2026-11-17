@@ -35,7 +35,7 @@ test("--help lists the commands and exits zero", async () => {
   await withDir(async (dir) => {
     const { code, stdout } = run(["--help"], dir);
     assert.equal(code, 0);
-    for (const command of ["init", "run", "dev", "eval", "bench", "describe"]) {
+    for (const command of ["init", "run", "dev", "eval", "bench", "describe", "pending", "call"]) {
       assert.match(stdout, new RegExp(`\\b${command}\\b`));
     }
   });
@@ -284,4 +284,30 @@ test("--version prints the manifest version, not the help text", async () => {
   const short = spawnSync(process.execPath, [CLI, "version"], { cwd: dir, encoding: "utf8" });
   assert.equal(short.stdout.trim(), pkg.version);
   await rm(dir, { recursive: true, force: true });
+});
+
+test("call --detach submits, pending lists it, and --run finishes the same run", async () => {
+  // The whole submit-and-return loop, offline, through the mock's queue binding: the
+  // path a serverless deployment walks instead of holding a socket for five minutes.
+  await withDir(async (dir) => {
+    assert.equal(run(["init", "."], dir).code, 0);
+
+    const detached = run(["--dir", ".", "call", "video", "a cat surfing", "--media", "mock", "--detach"], dir);
+    assert.equal(detached.code, 0, detached.stderr);
+    const match = /^pending\s+([0-9a-f-]{36})/m.exec(detached.stdout);
+    assert.ok(match !== null, `expected a pending line, got: ${detached.stdout}`);
+    const runId = match[1] as string;
+    assert.match(detached.stdout, /app-harness pending/);
+
+    const listed = run(["--dir", ".", "pending"], dir);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.match(listed.stdout, new RegExp(runId.slice(0, 8)));
+
+    const resumed = run(["--dir", ".", "call", "video", "a cat surfing", "--media", "mock", "--run", runId], dir);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.match(resumed.stdout, /mock\/mock-gif-v1 · video/);
+
+    const after = run(["--dir", ".", "pending"], dir);
+    assert.equal(after.stdout.trim(), "nothing pending", "the run finished, and the journal says so");
+  });
 });

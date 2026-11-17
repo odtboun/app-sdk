@@ -11,9 +11,17 @@ import {
   bindingCostMicros,
   bindingFor,
   capabilityModality,
-  invokeBinding,
+  awaitJob,
   mergeBindings,
+  outcomeFromResponse,
+  prepareInvoke,
+  submitInvoke,
   type BillingUnit,
+  type BindingCtx,
+  type BindingDeps,
+  type BindingOutcome,
+  type PreparedInvoke,
+  type SubmittedJob,
   type ModelBinding,
   type ModelCapability,
 } from "../media/bindings.ts";
@@ -44,6 +52,7 @@ import type {
   RunRecord,
   RunResult,
   RunStatus,
+  RunStatusView,
   StepRecord,
   Store,
   Tool,
@@ -1012,6 +1021,23 @@ export class AppHarness implements Harness {
    * The binding comes from `mediaBindings` or from the request; everything about
    * the vendor lives there, so nothing in this file knows a model name.
    */
+  /** Everything one binding call needs, from the harness's config and this request. */
+  private mediaDeps(request: InvokeRequest): BindingDeps {
+    return {
+      fetch: this.mediaFetch ?? globalThis.fetch,
+      ...(this.mediaBaseUrl === undefined ? {} : { baseUrl: this.mediaBaseUrl }),
+      env: this.env ?? process.env,
+      ...(this.urlFor === undefined ? {} : { getUrl: this.urlFor }),
+      // `always` (the default) is what a caller wants when the bytes are the product;
+      // `lazy` and `never` exist because a 5 s Kling clip is 7.3 MB and copying it into
+      // a blob store the caller never reads is egress for nothing.
+      download: this.download === "always",
+      // The deadline matters more here than anywhere: `invoke` is what a media app
+      // calls, and it used to inherit a ~50 s ceiling nobody could see or change.
+      ...pollDeps(this.poll, request.poll),
+    };
+  }
+
   /**
    * The bytes behind an artifact id. With `download: "lazy"` they were never copied,
    * so this asks the journal where the vendor put them and fetches once, caching.
@@ -1098,6 +1124,12 @@ export class AppHarness implements Harness {
     const runId = request.runId ?? randomUUID();
     const attachments = request.attachments ?? (request.attachment === undefined ? [] : [request.attachment]);
     const attachment = attachments[0];
+    const ctx: BindingCtx = {
+      ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
+      ...(attachment === undefined ? {} : { attachment }),
+      ...(attachments.length > 1 ? { attachments } : {}),
+      ...(request.params === undefined ? {} : { params: request.params }),
+    };
     // The model is part of the identity: pointing the same request at a different
     // vendor is a different call, and must not replay the first one's answer.
     const args = {
@@ -1112,12 +1144,19 @@ export class AppHarness implements Harness {
       params: request.params,
     };
     const key = idempotencyKey(runId, INVOKE_STEP, MODEL_INVOKE, args);
+    const callId = `invoke_${key.slice(0, 8)}`;
 
     const prior = await this.store.getRun(runId);
     // A replay is checked before the intent is written, so a crash between the two
     // writes re-calls at most once and is never recorded twice.
     const recorded = prior?.results.find((result) => result.idempotencyKey === key && result.ok);
     if (recorded !== undefined && isInvokeOutput(recorded.output)) {
+      // A job that was submitted and returned: this call is the continuation, and the
+      // journal — not the caller's memory — holds where the vendor put it.
+      const output = recorded.output;
+      if (isPendingOutput(output)) {
+        return await this.resumeInvoke(capability, binding, ctx, request, runId, key, callId, output);
+      }
       return { ...toInvokeResult(recorded.output, runId), replayed: true };
     }
 
@@ -1165,7 +1204,6 @@ export class AppHarness implements Harness {
       );
     }
 
-    const callId = `invoke_${key.slice(0, 8)}`;
     await this.store.putIntent({
       runId,
       step: INVOKE_STEP,
@@ -1177,49 +1215,232 @@ export class AppHarness implements Harness {
       createdAt: this.now(),
     });
 
+    const deps = this.mediaDeps(request);
     const startedAt = this.now();
-    let outcome: Awaited<ReturnType<typeof invokeBinding>>;
-    try {
-      outcome = await invokeBinding(
-        binding,
-        {
-          ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
-          ...(attachment === undefined ? {} : { attachment }),
-          ...(attachments.length > 1 ? { attachments } : {}),
-          ...(request.params === undefined ? {} : { params: request.params }),
-        },
-        {
-          fetch: this.mediaFetch ?? globalThis.fetch,
-          ...(this.mediaBaseUrl === undefined ? {} : { baseUrl: this.mediaBaseUrl }),
-          env: this.env ?? process.env,
-          ...(this.urlFor === undefined ? {} : { getUrl: this.urlFor }),
-          // `always` (the default) is what a caller wants when the bytes are the
-          // product; `lazy` and `never` exist because a 5 s Kling clip is 7.3 MB and
-          // copying it into a blob store the caller never reads is egress for nothing.
-          download: this.download === "always",
-          // The deadline matters more here than anywhere: `invoke` is what a media app
-          // calls, and it used to inherit a ~50 s ceiling nobody could see or change.
-          ...pollDeps(this.poll, request.poll),
-        },
-      );
-    } catch (e) {
-      // The intent stays and the result says it failed: a retry with the same run
-      // is a resume, not a second charge.
-      const failure = isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+
+    // ---- submit and return -------------------------------------------------
+    // A media job is minutes; an HTTP request is not. Submit, journal where the job
+    // lives, return. `invoke` with the same runId later continues it.
+    if (request.wait === false) {
+      if (binding.transport !== "queue") {
+        throw new HarnessError(
+          "config_invalid",
+          `binding ${binding.provider}/${binding.model} is a 'sync' transport: its answer IS the response, so there is nothing to return early. submit-and-return needs 'queue' (it is what status_url is for).`,
+          { capability, transport: binding.transport },
+        );
+      }
+      let job: SubmittedJob;
+      try {
+        job = await submitInvoke(await prepareInvoke(binding, ctx, deps), deps);
+      } catch (e) {
+        await this.failInvoke(runId, key, callId, startedAt, e);
+        throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+      }
+
+      const pending: PendingInvokeOutput = {
+        pending: true,
+        job,
+        capability,
+        provider: binding.provider,
+        model: binding.model,
+        unit: binding.unit,
+        quantity: estimate.quantity,
+        costMicros: estimate.costMicros,
+        estimateMicros: estimate.costMicros,
+        submittedAt: this.now(),
+      };
+      // The run stays open on purpose: it is a job, not a result.
       await this.store.putResult({
         runId,
         step: INVOKE_STEP,
         callId,
         tool: MODEL_INVOKE,
-        ok: false,
-        error: failure.code,
+        ok: true,
+        output: pending,
         idempotencyKey: key,
         durationMs: this.now() - startedAt,
         createdAt: this.now(),
       });
-      await this.store.finishRun(runId, { status: "error", reason: failure.code, endedAt: this.now() });
-      throw failure;
+      return {
+        runId,
+        status: "pending",
+        capability,
+        provider: binding.provider,
+        model: binding.model,
+        unit: binding.unit,
+        quantity: estimate.quantity,
+        costMicros: estimate.costMicros,
+        estimateMicros: estimate.costMicros,
+        job,
+        replayed: false,
+      };
     }
+
+    // ---- one call ----------------------------------------------------------
+    let response: Record<string, unknown>;
+    let prepared: PreparedInvoke;
+    let outcome: BindingOutcome;
+    try {
+      prepared = await prepareInvoke(binding, ctx, deps);
+      response =
+        binding.transport === "queue"
+          ? await awaitJob(binding, await submitInvoke(prepared, deps), deps)
+          : await (async (): Promise<Record<string, unknown>> => {
+              // A sync binding answers in the POST itself; `prepareInvoke` did the work
+              // that has to happen before it.
+              return await this.syncCall(prepared, deps);
+            })();
+      outcome = await outcomeFromResponse(prepared, response, deps);
+    } catch (e) {
+      await this.failInvoke(runId, key, callId, startedAt, e);
+      throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+    }
+
+    return await this.recordOutcome({
+      runId,
+      key,
+      callId,
+      capability,
+      attachment,
+      outcome,
+      estimateMicros: estimate.costMicros,
+      startedAt,
+      replayed: false,
+    });
+  }
+
+  /**
+   * What a run is doing: `pending` means a job was submitted and nothing is waiting on
+   * it. This is the question after a crash, and the only way a serverless caller can
+   * find the jobs its dead process submitted.
+   */
+  async runStatus(runId: string): Promise<RunStatusView> {
+    const record = await this.store.getRun(runId);
+    if (record === null) return { runId, status: "missing" };
+
+    const pending = record.results.find((result) => result.ok && isInvokeOutput(result.output) && isPendingOutput(result.output));
+    if (pending !== undefined && record.status !== "ok" && record.status !== "error") {
+      const output = pending.output as PendingInvokeOutput;
+      const submittedAt = output.submittedAt ?? pending.createdAt;
+      return {
+        runId,
+        status: "pending",
+        capability: output.capability,
+        model: output.model,
+        job: output.job,
+        submittedAt,
+        ageMs: this.now() - submittedAt,
+      };
+    }
+
+    const finished = record.results.find((result) => result.ok && isInvokeOutput(result.output));
+    if (finished !== undefined && isInvokeOutput(finished.output) && record.status === "ok") {
+      return { runId, status: "ok", result: { ...toInvokeResult(finished.output, runId), replayed: false } };
+    }
+
+    return {
+      runId,
+      status: record.status === "error" ? "error" : record.status === "ok" ? "ok" : "running",
+      ...(record.reason === undefined ? {} : { reason: record.reason }),
+    };
+  }
+
+  /** Every submitted job nothing has finished. The first question after a crash. */
+  async pending(opts: { limit?: number } = {}): Promise<RunStatusView[]> {
+    const runs = await this.store.listRuns({ limit: opts.limit ?? 50 });
+    const out: RunStatusView[] = [];
+    for (const run of runs) {
+      const view = await this.runStatus(run.runId);
+      if (view.status === "pending") out.push(view);
+    }
+    return out;
+  }
+
+  /** A sync binding: one POST, the answer in the response. */
+  private async syncCall(prepared: PreparedInvoke, deps: BindingDeps): Promise<Record<string, unknown>> {
+    const response = await deps.fetch(prepared.endpoint, {
+      method: "POST",
+      headers: prepared.headers,
+      body: JSON.stringify(prepared.body),
+    });
+    if (!response.ok) {
+      throw new HarnessError(
+        "media_provider_error",
+        `${prepared.binding.provider}: '${prepared.binding.model}' — HTTP ${String(response.status)}`,
+        { provider: prepared.binding.provider, model: prepared.binding.model, status: response.status, hop: "call" },
+      );
+    }
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  /** The failure that leaves the intent in place: a retry is a resume, not a charge. */
+  private async failInvoke(runId: string, key: string, callId: string, startedAt: number, e: unknown): Promise<void> {
+    const failure = isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+    await this.store.putResult({
+      runId,
+      step: INVOKE_STEP,
+      callId,
+      tool: MODEL_INVOKE,
+      ok: false,
+      error: failure.code,
+      idempotencyKey: key,
+      durationMs: this.now() - startedAt,
+      createdAt: this.now(),
+    });
+    await this.store.finishRun(runId, { status: "error", reason: failure.code, endedAt: this.now() });
+  }
+
+  /**
+   * Continue a submitted job. The handles came out of the journal, so this works in a
+   * process that never saw the submit — which is the point of submit-and-return.
+   */
+  private async resumeInvoke(
+    capability: ModelCapability,
+    binding: ModelBinding,
+    ctx: BindingCtx,
+    request: InvokeRequest,
+    runId: string,
+    key: string,
+    callId: string,
+    pending: PendingInvokeOutput,
+  ): Promise<InvokeResult> {
+    const deps = this.mediaDeps(request);
+    const startedAt = this.now();
+    let outcome: BindingOutcome;
+    try {
+      const prepared = await prepareInvoke(binding, ctx, deps);
+      const response = await awaitJob(binding, pending.job, deps);
+      outcome = await outcomeFromResponse(prepared, response, deps);
+    } catch (e) {
+      await this.failInvoke(runId, key, callId, startedAt, e);
+      throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+    }
+    return await this.recordOutcome({
+      runId,
+      key,
+      callId,
+      capability,
+      attachment: ctx.attachment,
+      outcome,
+      estimateMicros: pending.estimateMicros ?? pending.costMicros,
+      startedAt,
+      replayed: false,
+    });
+  }
+
+  /** One place turns an outcome into journal rows, events and a result. */
+  private async recordOutcome(p: {
+    runId: string;
+    key: string;
+    callId: string;
+    capability: ModelCapability;
+    attachment: Attachment | undefined;
+    outcome: BindingOutcome;
+    estimateMicros: number;
+    startedAt: number;
+    replayed: boolean;
+  }): Promise<InvokeResult> {
+    const { runId, key, callId, capability, attachment, outcome, estimateMicros } = p;
 
     // Bytes never enter the journal: the artifact id does, and the bytes go where
     // every other artifact goes. `never` returns no id at all, so nothing pretends the
@@ -1229,14 +1450,14 @@ export class AppHarness implements Harness {
     if (artifactId !== undefined && outcome.bytes !== undefined) {
       await this.blobs?.put?.(artifactId, outcome.bytes);
     }
-    const output = {
+    const output: InvokeOutputRecord = {
       capability,
       provider: outcome.provider,
       model: outcome.model,
       unit: outcome.unit,
       quantity: outcome.quantity,
       costMicros: outcome.costMicros,
-      estimateMicros: estimate.costMicros,
+      estimateMicros,
       ...(outcome.providerCostUsd === undefined ? {} : { providerCostUsd: outcome.providerCostUsd }),
       ...(outcome.text === undefined ? {} : { text: outcome.text }),
       ...(artifactId === undefined ? {} : { artifactId }),
@@ -1252,7 +1473,7 @@ export class AppHarness implements Harness {
       ok: true,
       output,
       idempotencyKey: key,
-      durationMs: this.now() - startedAt,
+      durationMs: this.now() - p.startedAt,
       createdAt: this.now(),
     });
 
@@ -1277,9 +1498,8 @@ export class AppHarness implements Harness {
     await this.store.appendEvents(runId, events, this.now());
     await this.store.finishRun(runId, { status: "ok", output, endedAt: this.now() });
 
-    return { ...toInvokeResult(output, runId), replayed: false };
+    return { ...toInvokeResult(output, runId), replayed: p.replayed };
   }
-
   // -------------------------------------------------------------------------
 
   /**
@@ -1760,6 +1980,26 @@ interface InvokeOutputRecord {
   artifactId?: string;
   mime?: string;
   url?: string;
+}
+
+/**
+ * A submitted but unfinished job, as it sits in the journal. `invoke` reads this back
+ * to continue the job in a process that never saw the submit.
+ */
+interface PendingInvokeOutput extends InvokeOutputRecord {
+  pending: true;
+  job: SubmittedJob;
+  submittedAt: number;
+}
+
+function isPendingOutput(output: InvokeOutputRecord): output is PendingInvokeOutput {
+  const job = (output as { job?: { statusUrl?: unknown; responseUrl?: unknown } }).job;
+  return (
+    (output as { pending?: unknown }).pending === true &&
+    job !== undefined &&
+    typeof job.statusUrl === "string" &&
+    typeof job.responseUrl === "string"
+  );
 }
 
 function isInvokeOutput(value: unknown): value is InvokeOutputRecord {

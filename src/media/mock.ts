@@ -263,7 +263,11 @@ export function mockBindings(pricing: MediaPricing = DEFAULT_MEDIA_PRICING): Mod
       ...shared,
       capability: "video",
       model: "mock-gif-v1",
-      endpoint: "mock://local/video",
+      // Queue on purpose: the mock is how CI and a first run touch the poll path, and
+      // the poll path is where the real bugs were (a ~50 s ceiling nobody could see).
+      // `--detach`, `pending` and a resume all work offline because of this line.
+      transport: "queue",
+      endpoint: "mock://queue/video",
       fields,
       result_paths: ["video.url"],
       unit: "second",
@@ -336,6 +340,24 @@ export function mockBindingFetch(
         status: 200,
         headers: { "content-type": mimeFromMagic(bytes) ?? "application/octet-stream" },
       });
+    }
+    // A mock queue: submit answers a job, the status is COMPLETED at once, and the
+    // response is the same body the sync endpoint returns. `mock://jobs/<id>` keeps
+    // the id in the url so a resumed run can be told apart from a fresh one.
+    if (url.startsWith("mock://queue/")) {
+      // The capability is the first segment; what follows is the job path.
+      const capability = url.slice("mock://queue/".length).split("/")[0] ?? "";
+      const jobId = `mock_job_${capability}`;
+      if (init?.method === "POST") {
+        return json({
+          request_id: jobId,
+          status_url: `mock://queue/${capability}/requests/${jobId}/status`,
+          response_url: `mock://queue/${capability}/requests/${jobId}`,
+        });
+      }
+      if (url.endsWith("/status")) return json({ status: "COMPLETED" });
+      const local = (async (): Promise<Response> => handle(`mock://local/${capability}`, init))();
+      return await local;
     }
     if (!url.startsWith("mock://local/")) return new Response(`mock: unknown endpoint ${url}`, { status: 404 });
 

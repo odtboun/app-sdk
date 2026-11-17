@@ -69,6 +69,7 @@ Commands
   call <capability> "prompt"  one model binding: text, or an artifact id and its cost
   bench                   prefix-cache benchmark: harness layout vs naive
   push                    upload this app context to a runtime (app-harness push --app <id>)
+  pending                 media jobs submitted and not finished (the first question after a crash)
   describe                print the app context and its hashes
   config                  print the resolved provider, model and paths
   help                    this text
@@ -93,6 +94,8 @@ Options
   --binding <json>        call: run this binding instead of the configured one
   --param <key=value>     call: aspect=16:9, duration_sec=5, voice=…  (repeatable)
   --url <url>             call: the reachable url for the attached file
+  --detach                call: submit and return (a media job is minutes)
+  --run <id>              call: continue a job the journal already has
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
@@ -147,6 +150,8 @@ const FLAGS_WITH_VALUES = new Set([
   "max-steps",
   "max-cost",
   "iterations",
+  "run",
+  "limit",
   // Media. A flag missing from this set parses as the literal "true" — which
   // once turned a path into a URL. See the note above.
   "image",
@@ -776,26 +781,28 @@ async function cmdCall(args: Args): Promise<number> {
   const prompt = rest.join(" ");
   const resolved = await resolveAll(args);
 
-  const attachments = await attachmentsFromFlags(args);
-  if (attachments.length > 1) {
-    throw new HarnessError("media_invalid", "call takes at most one attachment (--image, --audio or --video)");
-  }
-  const declared = attachments[0];
+  const declaredAll = await attachmentsFromFlags(args);
   // A binding takes a *url*, never bytes. The mock mints one for itself; any other
   // provider needs `--url` (a runtime mints a signed artifact url), and without it
   // the executor refuses before the first fetch — which is the point of the guard.
   const url = flag(args, "url");
-  const attachment: Attachment | undefined =
-    declared === undefined
-      ? undefined
-      : {
-          ...declared,
-          ...(url !== undefined ? { url } : resolved.mediaName === "mock" ? { url: `mock://artifact/${declared.id}` } : {}),
-        };
+  // Every declared input gets a url the same way: `--url` for the first, the mock's own
+  // scheme for the rest. A binding with an array field takes all of them.
+  const withUrls = (items: Attachment[]): Attachment[] =>
+    items.map((item, index) => ({
+      ...item,
+      ...(index === 0 && url !== undefined
+        ? { url }
+        : resolved.mediaName === "mock"
+          ? { url: `mock://artifact/${item.id}` }
+          : {}),
+    }));
+  const attachments = withUrls(declaredAll);
+  const attachment = attachments[0];
 
   const custom = bindingFromFlag(flag(args, "binding"));
   const params = callParams(args);
-  const mediaFetch = fetchForMedia(resolved, attachment === undefined ? [] : [attachment]);
+  const mediaFetch = fetchForMedia(resolved, attachments);
   const harness = await buildHarness(resolved, args, {
     ...(custom === undefined ? { mediaBindings: configuredBindings(resolved) } : {}),
     ...(mediaFetch === undefined ? {} : { mediaFetch }),
@@ -806,13 +813,36 @@ async function cmdCall(args: Args): Promise<number> {
     throw new HarnessError("media_unsupported", "this harness cannot invoke a binding");
   }
 
+  const maxCost = flag(args, "max-cost");
+  const run = flag(args, "run");
   const result = await invoke.call(harness, capability, {
     ...(prompt === "" ? {} : { prompt }),
     ...(attachment === undefined ? {} : { attachment }),
+    ...(attachments.length > 1 ? { attachments } : {}),
     ...(params === undefined ? {} : { params }),
     ...(custom === undefined ? {} : { binding: custom }),
+    // `--run` continues a job the journal already has; `--detach` starts one and
+    // returns instead of holding the terminal for five minutes.
+    ...(run === undefined ? {} : { runId: run }),
+    ...(args.flags.has("detach") ? { wait: false } : {}),
+    ...(maxCost === undefined ? {} : { budget: { maxCostUsd: Number(maxCost) } }),
   });
   harness.close?.();
+
+  if (result.status === "pending") {
+    const money = `$${((result.estimateMicros ?? result.costMicros) / 1_000_000).toFixed(3)}`;
+    if (args.flags.has("json")) {
+      process.stdout.write(`${JSON.stringify({ run_id: result.runId, status: "pending", job: result.job, estimate_micros: result.estimateMicros ?? result.costMicros }, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(
+      `pending  ${result.runId}\n` +
+        `  ${result.provider}/${result.model} · ${result.unit} · ~${money} estimated\n` +
+        `  app-harness call ${capability} --run ${result.runId}   # keep waiting\n` +
+        `  app-harness pending                                  # everything still out\n`,
+    );
+    return 0;
+  }
 
   if (args.flags.has("json")) {
     // The runtime's terminal shape, docs/MODEL_BINDINGS.md §5.
@@ -844,6 +874,32 @@ async function cmdCall(args: Args): Promise<number> {
     lines.push(`artifact ${result.artifactId} ${result.mime ?? ""}${result.url === undefined ? "" : ` · ${result.url}`}`.trimEnd());
   }
   process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function cmdPending(args: Args): Promise<number> {
+  const resolved = await resolveAll(args);
+  const harness = await buildHarness(resolved, args);
+  const pending = harness.pending;
+  if (pending === undefined) {
+    harness.close?.();
+    throw new HarnessError("media_unsupported", "this harness cannot read its journal");
+  }
+  const rows = await pending.call(harness, { limit: Number(flag(args, "limit") ?? 50) });
+  harness.close?.();
+  if (rows.length === 0) {
+    process.stdout.write("nothing pending\n");
+    return 0;
+  }
+  if (args.flags.has("json")) {
+    process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
+    return 0;
+  }
+  for (const row of rows) {
+    const age = row.ageMs === undefined ? "" : ` · ${String(Math.round(row.ageMs / 1000))}s`;
+    process.stdout.write(`${row.runId.slice(0, 8)}  ${row.capability ?? "?"} ${row.model ?? ""}${age}\n`);
+  }
+  process.stdout.write(`\nresume: app-harness call <capability> --run <id>\n`);
   return 0;
 }
 
@@ -1139,6 +1195,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdBench(args);
       case "push":
         return await cmdPush(args);
+      case "pending":
+        return await cmdPending(args);
       case "describe":
         return await cmdDescribe(args);
       case "config":

@@ -242,6 +242,12 @@ export interface InvokeRequest {
   /** This call's job deadline, overriding the harness's `poll`. */
   poll?: PollOptions;
   /**
+   * `false` submits a queue job and returns a handle instead of waiting for it —
+   * the seam a serverless deployment needs, because a media job is minutes and an
+   * HTTP request is not. Call `invoke` again with the same `runId` to continue it.
+   */
+  wait?: boolean;
+  /**
    * A ceiling for THIS call. Media prices are predictable (`unit × quantity`), so this
    * is checked before the submit: a 10 s clip at $0.40/s is $4.00, and nothing should
    * discover that after the vendor has charged for it.
@@ -261,9 +267,34 @@ export interface InvokeRequest {
  * cost. The runtime's wire form is snake_case (`artifact_id`, `cost_micros`);
  * this is its TypeScript spelling (§12 of `docs/MEDIA.md`).
  */
+/** What a run is doing, from the journal. */
+export interface RunStatusView {
+  runId: string;
+  status: "pending" | "running" | "ok" | "error" | "missing";
+  capability?: string;
+  model?: string;
+  reason?: string;
+  job?: InvokeJob;
+  submittedAt?: number;
+  ageMs?: number;
+  /** Present when the run finished. */
+  result?: InvokeResult;
+}
+
+/** Where a submitted job can be found later. Journaled, so a restart can resume it. */
+export interface InvokeJob {
+  statusUrl: string;
+  responseUrl: string;
+  requestId?: string;
+}
+
 export interface InvokeResult {
   /** The run this call was journaled under. Pass it back to replay instead of paying. */
   runId: string;
+  /** `pending` means submitted, not done: keep the runId and await it. */
+  status?: "ok" | "pending";
+  /** Present when `status` is `pending`. */
+  job?: InvokeJob;
   capability: ModelCapability;
   provider: string;
   model: string;
@@ -963,6 +994,10 @@ export interface Harness {
   invoke?(capability: ModelCapability, request?: InvokeRequest): Promise<InvokeResult>;
   /** What a call will cost, computed before it is sent. */
   estimate?(capability: ModelCapability, request?: InvokeRequest): InvokeEstimate;
+  /** What a run is doing — `pending` means submitted and not awaited by anyone. */
+  runStatus?(runId: string): Promise<RunStatusView>;
+  /** Every submitted job nothing has finished. */
+  pending?(opts?: { limit?: number }): Promise<RunStatusView[]>;
   /**
    * The bytes behind an artifact id, fetched on demand when `download` was `lazy`.
    * Returns `undefined` when the journal has no url for it either.

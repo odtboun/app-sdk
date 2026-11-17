@@ -866,18 +866,6 @@ export async function awaitJob(
   }
 }
 
-/** submit → poll → fetch, in one call. `submitBinding` + `awaitJob` split it in two. */
-async function queueTransport(
-  endpoint: string,
-  body: unknown,
-  headers: Record<string, string>,
-  binding: ModelBinding,
-  deps: BindingDeps,
-): Promise<Record<string, unknown>> {
-  const job = jobHandles(await post(endpoint, body, headers, binding, deps), endpoint, binding);
-  return await awaitJob(binding, job, deps);
-}
-
 async function downloadBytes(outcomeUrl: string, binding: ModelBinding, deps: BindingDeps): Promise<{ bytes: Uint8Array; mime: string }> {
   const response = await tryFetch("download", binding, deps, outcomeUrl);
   if (!response.ok) {
@@ -895,42 +883,70 @@ async function downloadBytes(outcomeUrl: string, binding: ModelBinding, deps: Bi
   };
 }
 
-/** Run one binding: `sync`/`queue`, result paths, micro-dollars — and no vendor. */
-export async function invokeBinding(
+/** Inputs with a reachable url, or a typed error naming what to supply. */
+async function resolveInputs(binding: ModelBinding, ctx: BindingCtx, deps: BindingDeps): Promise<BindingCtx> {
+  assertInput(binding, ctx);
+  const inputs = ctx.attachments ?? (ctx.attachment === undefined ? [] : [ctx.attachment]);
+  if (inputs.length === 0) return ctx;
+
+  const resolved: Attachment[] = [];
+  for (const input of inputs) {
+    const url = await resolvedUrl(input, deps);
+    if (url === undefined) {
+      const field = fieldName(attachmentField(binding, input.modality)) ?? "a url field";
+      throw new HarnessError(
+        "media_invalid",
+        `binding ${describe(binding)} needs a reachable URL for '${input.id}': ${input.modality} has none. ` +
+          `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${input.modality} (the runtime mints a signed artifact URL) and pass \`url\`, give the harness an \`upload\` hook, or supply \`getUrl\`.`,
+        { id: input.id, modality: input.modality, provider: binding.provider, fetched: 0 },
+      );
+    }
+    resolved.push(url === input.url ? input : { ...input, url });
+  }
+  return { ...ctx, attachments: resolved, attachment: resolved[0] };
+}
+
+/** The request, ready to send: what `sync` posts and what `queue` submits. */
+export interface PreparedInvoke {
+  binding: ModelBinding;
+  ctx: BindingCtx;
+  body: Record<string, unknown>;
+  endpoint: string;
+  headers: Record<string, string>;
+}
+
+export async function prepareInvoke(
   binding: ModelBinding,
   ctx: BindingCtx,
   deps: BindingDeps,
-): Promise<BindingOutcome> {
+): Promise<PreparedInvoke> {
   assertBinding(binding);
-  assertInput(binding, ctx);
+  const resolved = await resolveInputs(binding, ctx, deps);
+  return {
+    binding,
+    ctx: resolved,
+    body: bindingBody(binding, resolved),
+    endpoint: bindingEndpoint(binding, deps.baseUrl),
+    headers: requestHeaders(binding, deps),
+  };
+}
 
-  const inputs = ctx.attachments ?? (ctx.attachment === undefined ? [] : [ctx.attachment]);
-  if (inputs.length > 0) {
-    const resolved: Attachment[] = [];
-    for (const input of inputs) {
-      const url = await resolvedUrl(input, deps);
-      if (url === undefined) {
-        const field = fieldName(attachmentField(binding, input.modality)) ?? "a url field";
-        throw new HarnessError(
-          "media_invalid",
-          `binding ${describe(binding)} needs a reachable URL for '${input.id}': ${input.modality} has none. ` +
-            `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${input.modality} (the runtime mints a signed artifact URL) and pass \`url\`, give the harness an \`upload\` hook, or supply \`getUrl\`.`,
-          { id: input.id, modality: input.modality, provider: binding.provider, fetched: 0 },
-        );
-      }
-      resolved.push(url === input.url ? input : { ...input, url });
-    }
-    ctx = { ...ctx, attachments: resolved, attachment: resolved[0] };
-  }
+/**
+ * Submit and return the handle, without waiting. This is the seam a serverless
+ * deployment needs: a media job is minutes, an HTTP request is not.
+ */
+export async function submitInvoke(prepared: PreparedInvoke, deps: BindingDeps): Promise<SubmittedJob> {
+  const job = await post(prepared.endpoint, prepared.body, prepared.headers, prepared.binding, deps);
+  return jobHandles(job, prepared.endpoint, prepared.binding);
+}
 
-  const body = bindingBody(binding, ctx);
-  const endpoint = bindingEndpoint(binding, deps.baseUrl);
-  const headers = requestHeaders(binding, deps);
-  const response =
-    binding.transport === "queue"
-      ? await queueTransport(endpoint, body, headers, binding, deps)
-      : await syncTransport(endpoint, body, headers, binding, deps);
-
+/** The half that turns a vendor response into an outcome: paths, quantity, money, bytes. */
+export async function outcomeFromResponse(
+  prepared: PreparedInvoke,
+  response: Record<string, unknown>,
+  deps: BindingDeps,
+): Promise<BindingOutcome> {
+  const { binding, ctx } = prepared;
   const hit = firstResultPath(response, binding.result_paths);
   if (hit === undefined) {
     throw new HarnessError(
@@ -966,6 +982,20 @@ export async function invokeBinding(
   if (deps.download !== true) return { ...base, url: hit.value };
   const { bytes, mime } = await downloadBytes(hit.value, binding, deps);
   return { ...base, url: hit.value, bytes, mime };
+}
+
+/** Run one binding: `sync`/`queue`, result paths, micro-dollars — and no vendor. */
+export async function invokeBinding(
+  binding: ModelBinding,
+  ctx: BindingCtx,
+  deps: BindingDeps,
+): Promise<BindingOutcome> {
+  const prepared = await prepareInvoke(binding, ctx, deps);
+  const response =
+    binding.transport === "queue"
+      ? await awaitJob(binding, await submitInvoke(prepared, deps), deps)
+      : await syncTransport(prepared.endpoint, prepared.body, prepared.headers, binding, deps);
+  return await outcomeFromResponse(prepared, response, deps);
 }
 
 /**
