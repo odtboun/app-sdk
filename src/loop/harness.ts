@@ -48,6 +48,7 @@ import type {
   ToolResultRecord,
   ToolSchema,
   Contract,
+  PollOptions,
 } from "../types.ts";
 import { estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
@@ -150,6 +151,7 @@ export class AppHarness implements Harness {
   private readonly now: () => number;
   private readonly appId: string;
   private readonly model: { default: string; scout?: string };
+  private readonly poll: PollOptions | undefined;
   private readonly runtime: ToolRuntime;
   /** Media input/output. All optional: a text-only app pays nothing for them. */
   readonly media: MediaProvider | undefined;
@@ -223,6 +225,7 @@ export class AppHarness implements Harness {
     const probe = buildCachePlan(this.context, { input: "" }, { maxUserBlockChars: this.limits.maxUserBlockChars });
     this.prefix = { hash: probe.appPrefix.hash, tokensEst: probe.appPrefix.tokensEst };
     this.runtime = buildToolRuntime(this.context, allTools, probe);
+    this.poll = options.poll;
   }
 
   /** Release the journal handle, if the store has one. */
@@ -1091,6 +1094,9 @@ export class AppHarness implements Harness {
           // A binding call is a download too: "bytes out" is the artifact, and an
           // id with no bytes behind it is not something a caller can show.
           download: true,
+          // The deadline matters more here than anywhere: `invoke` is what a media app
+          // calls, and it used to inherit a ~50 s ceiling nobody could see or change.
+          ...pollDeps(this.poll, request.poll),
         },
       );
     } catch (e) {
@@ -1792,6 +1798,22 @@ function checkContract(
   }
   const issues = validateAgainstSchema(contract.schema, value);
   return issues.length === 0 ? { ok: true, value } : { ok: false, issues };
+}
+
+/** `PollOptions` (public) → `BindingDeps` fields (internal). Call overrides harness. */
+function pollDeps(base: PollOptions | undefined, override: PollOptions | undefined): {
+  pollMaxWaitMs?: number;
+  pollIntervalMs?: number;
+  pollBackoff?: number;
+  pollMaxIntervalMs?: number;
+} {
+  const merged = { ...base, ...override };
+  return {
+    ...(merged.maxWaitMs === undefined ? {} : { pollMaxWaitMs: merged.maxWaitMs }),
+    ...(merged.intervalMs === undefined ? {} : { pollIntervalMs: merged.intervalMs }),
+    ...(merged.backoff === undefined ? {} : { pollBackoff: merged.backoff }),
+    ...(merged.maxIntervalMs === undefined ? {} : { pollMaxIntervalMs: merged.maxIntervalMs }),
+  };
 }
 
 /** The model's arguments, parsed if they parse: a record keeps what was asked, not a string. */

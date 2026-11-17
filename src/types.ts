@@ -234,6 +234,8 @@ export interface InvokeRequest {
   params?: BindingParams;
   /** Resume a previous invoke: same id, same args, no second charge. */
   runId?: string;
+  /** This call's job deadline, overriding the harness's `poll`. */
+  poll?: PollOptions;
   binding?: ModelBinding;
 }
 
@@ -826,6 +828,18 @@ export interface JournalOptions {
   batchEvents?: boolean;
 }
 
+/**
+ * How long a queue job may take and how often to ask. A GPU job is minutes, so the
+ * deadline defaults to ten; the old 120 × 250 ms was ~50 s and failed every real
+ * video job measured.
+ */
+export interface PollOptions {
+  maxWaitMs?: number;
+  intervalMs?: number;
+  backoff?: number;
+  maxIntervalMs?: number;
+}
+
 export interface HarnessOptions {
   /** App context directory, or an already-loaded context. */
   context: string | AppContext;
@@ -871,6 +885,8 @@ export interface HarnessOptions {
   mediaFetch?: typeof fetch;
   /** Where `auth.env` is read for a binding. Default `process.env`. */
   env?: Record<string, string | undefined>;
+  /** A queue job's deadline and polling. Default: 10 min, backing off 1.5× to 5 s. */
+  poll?: PollOptions;
   /** Defaults from docs/MEDIA.md §7. */
   mediaLimits?: Partial<MediaLimits>;
   /** Injected clock. Only ever used for timings and journal fields, never the prefix. */

@@ -122,10 +122,22 @@ export interface BindingDeps {
   headers?: Record<string, string>;
   /** Where `${base}/${model}` resolves. Default `https://queue.fal.run`. */
   baseUrl?: string;
-  /** Default 250 ms. */
+  /**
+   * How long one queue job may take, in milliseconds. **Default 600_000 (10 minutes)**,
+   * because a GPU job is minutes and no video model finishes in the ~50 s that
+   * 120 polls × 250 ms used to allow.
+   */
+  pollMaxWaitMs?: number;
+  /** First poll interval. Default 250 ms. */
   pollIntervalMs?: number;
-  /** Default 120 attempts (~30 s at 250 ms). */
+  /** Each poll lengthens the next wait by this factor. Default 1.5. */
+  pollBackoff?: number;
+  /** Ceiling for the interval, so a long job still checks in. Default 5_000 ms. */
+  pollMaxIntervalMs?: number;
+  /** An optional extra cap, in polls. The deadline is the real bound. */
   pollAttempts?: number;
+  /** Injected clock, so a test can prove the deadline without waiting ten minutes. */
+  now?: () => number;
   /** Injected so a test never waits on a real timer. */
   sleep?: (ms: number) => Promise<void>;
   /** Fetch the bytes behind a binary result, instead of returning only its url. */
@@ -154,6 +166,17 @@ export interface BindingOutcome {
 
 /** `MEDIA.md` §8 bills per second; a clip with no duration bills as 5 s, never 0. */
 export const DEFAULT_BILLED_SECONDS = 5;
+
+/**
+ * The poll ceiling. 120 polls × 250 ms was ~50 s of sleeping plus request latency —
+ * measured to fail every real fal video job (53.7 s, 59.5 s, 71.1 s and 280.1 s),
+ * and to fail a 46–205 s podcast workflow. A deadline in milliseconds is the only
+ * honest unit here: attempts × interval is not a duration once RTT is included.
+ */
+export const DEFAULT_POLL_MAX_WAIT_MS = 600_000;
+export const DEFAULT_POLL_INTERVAL_MS = 250;
+export const DEFAULT_POLL_BACKOFF = 1.5;
+export const DEFAULT_POLL_MAX_INTERVAL_MS = 5_000;
 
 /** Capabilities whose answer is bytes. The rest answer text. */
 const BINARY: Record<ModelCapability, boolean> = {
@@ -553,13 +576,56 @@ async function readObject(response: Response, binding: ModelBinding, what: strin
   return parsed;
 }
 
-async function post(url: string, body: unknown, headers: Record<string, string>, binding: ModelBinding, deps: BindingDeps): Promise<Record<string, unknown>> {
-  const response = await deps.fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+/** The undici code behind a `TypeError: fetch failed`, which is otherwise a shrug. */
+function fetchCause(e: unknown): string | undefined {
+  const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+  if (cause === undefined) return undefined;
+  return typeof cause.code === "string" ? cause.code : typeof cause.message === "string" ? cause.message : undefined;
+}
+
+/**
+ * A fetch that names the hop it was on. `media_provider_error: fetch failed` cost a
+ * customer an hour; `media_provider_error: submit — fetch failed (UND_ERR_CONNECT_TIMEOUT)`
+ * costs a minute, and the `cause` is preserved for the stack.
+ */
+async function tryFetch(
+  hop: string,
+  binding: ModelBinding,
+  deps: BindingDeps,
+  input: string,
+  init?: RequestInit,
+): Promise<Response> {
+  try {
+    return await deps.fetch(input, init);
+  } catch (e) {
+    const code = fetchCause(e);
+    throw new HarnessError(
+      "media_provider_error",
+      `${binding.provider}: ${hop} — fetch failed${code === undefined ? "" : ` (${code})`}. ` +
+        "A connect timeout usually means the network, not the model; retrying is safe on reads, not on submit.",
+      { provider: binding.provider, model: binding.model, hop, ...(code === undefined ? {} : { cause: code }) },
+      { cause: e },
+    );
+  }
+}
+
+async function post(
+  url: string,
+  body: unknown,
+  headers: Record<string, string>,
+  binding: ModelBinding,
+  deps: BindingDeps,
+): Promise<Record<string, unknown>> {
+  const response = await tryFetch("submit", binding, deps, url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
   if (!response.ok) {
     throw new HarnessError(
       "media_provider_error",
       `${binding.provider}: submit '${binding.model}' — HTTP ${String(response.status)} ${await safeText(response)}`,
-      { provider: binding.provider, model: binding.model, status: response.status },
+      { provider: binding.provider, model: binding.model, status: response.status, hop: "submit" },
     );
   }
   return await readObject(response, binding, "submit");
@@ -573,29 +639,46 @@ async function syncTransport(
   binding: ModelBinding,
   deps: BindingDeps,
 ): Promise<Record<string, unknown>> {
-  const response = await deps.fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
+  const response = await tryFetch("call", binding, deps, endpoint, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
   if (!response.ok) {
     throw new HarnessError(
       "media_provider_error",
       `${binding.provider}: '${binding.model}' — HTTP ${String(response.status)} ${await safeText(response)}`,
-      { provider: binding.provider, model: binding.model, status: response.status },
+      { provider: binding.provider, model: binding.model, status: response.status, hop: "call" },
     );
   }
   return await readObject(response, binding, "response");
 }
 
-/** submit → poll → fetch: `status_url`/`response_url`, or §4's `request_id` shape. */
-async function queueTransport(
-  endpoint: string,
-  body: unknown,
-  headers: Record<string, string>,
-  binding: ModelBinding,
-  deps: BindingDeps,
-): Promise<Record<string, unknown>> {
-  const job = await post(endpoint, body, headers, binding, deps);
+/**
+ * Where a submitted job can be found later. Journaled by `wait: false`, so a later
+ * poll — or a different process — resumes the job instead of paying for a second one.
+ */
+export interface SubmittedJob {
+  statusUrl: string;
+  responseUrl: string;
+  requestId?: string;
+}
+
+/** The queue handshake: POST, then read the two urls fal hands back. */
+function jobHandles(job: Record<string, unknown>, endpoint: string, binding: ModelBinding): SubmittedJob {
   const requestId = typeof job["request_id"] === "string" ? job["request_id"] : undefined;
-  const statusUrl = typeof job["status_url"] === "string" ? job["status_url"] : requestId === undefined ? undefined : `${endpoint}/requests/${requestId}/status`;
-  const responseUrl = typeof job["response_url"] === "string" ? job["response_url"] : requestId === undefined ? undefined : `${endpoint}/requests/${requestId}`;
+  const statusUrl =
+    typeof job["status_url"] === "string"
+      ? job["status_url"]
+      : requestId === undefined
+        ? undefined
+        : `${endpoint}/requests/${requestId}/status`;
+  const responseUrl =
+    typeof job["response_url"] === "string"
+      ? job["response_url"]
+      : requestId === undefined
+        ? undefined
+        : `${endpoint}/requests/${requestId}`;
   if (statusUrl === undefined || responseUrl === undefined) {
     throw new HarnessError(
       "media_provider_error",
@@ -603,28 +686,78 @@ async function queueTransport(
       { provider: binding.provider, model: binding.model },
     );
   }
+  return {
+    statusUrl,
+    responseUrl,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
 
-  const pollAttempts = deps.pollAttempts ?? 120;
-  const pollIntervalMs = deps.pollIntervalMs ?? 250;
-  const sleep = deps.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
+/**
+ * Poll one submitted job until it finishes, or until the deadline says it will not.
+ *
+ * A deadline, not an attempt cap: the interval grows, so `attempts × interval` stops
+ * describing any duration the moment the first backoff lands. On timeout the error
+ * carries the job urls, because the job is usually still running and the caller can
+ * keep waiting rather than pay again.
+ */
+export async function awaitJob(
+  binding: ModelBinding,
+  job: SubmittedJob,
+  deps: BindingDeps,
+): Promise<Record<string, unknown>> {
+  const deadlineMs = deps.pollMaxWaitMs ?? DEFAULT_POLL_MAX_WAIT_MS;
+  const maxIntervalMs = deps.pollMaxIntervalMs ?? DEFAULT_POLL_MAX_INTERVAL_MS;
+  const backoff = deps.pollBackoff ?? DEFAULT_POLL_BACKOFF;
+  const now = deps.now ?? ((): number => Date.now());
+  const sleep =
+    deps.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
+  const headers = requestHeaders(binding, deps);
 
-  for (let attempt = 0; attempt < pollAttempts; attempt += 1) {
-    const poll = await deps.fetch(statusUrl, { headers });
+  const startedAt = now();
+  let interval = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  let polls = 0;
+
+  for (;;) {
+    const elapsed = now() - startedAt;
+    const outOfAttempts = deps.pollAttempts !== undefined && polls >= deps.pollAttempts;
+    if (elapsed >= deadlineMs || outOfAttempts) {
+      throw new HarnessError(
+        "media_provider_error",
+        `${binding.provider}: '${binding.model}' did not finish within ${String(Math.round(elapsed))} ms ` +
+          `(poll.maxWaitMs = ${String(deadlineMs)}${outOfAttempts ? `, pollAttempts = ${String(deps.pollAttempts)}` : ""}). ` +
+          "The job is probably still running: keep the run and await it again, or raise maxWaitMs.",
+        {
+          provider: binding.provider,
+          model: binding.model,
+          deadlineMs,
+          elapsedMs: Math.round(elapsed),
+          polls,
+          statusUrl: job.statusUrl,
+          responseUrl: job.responseUrl,
+        },
+      );
+    }
+
+    polls += 1;
+    const poll = await tryFetch("poll", binding, deps, job.statusUrl, { headers });
     if (!poll.ok) {
       throw new HarnessError("media_provider_error", `${binding.provider}: poll — HTTP ${String(poll.status)}`, {
         provider: binding.provider,
         model: binding.model,
         status: poll.status,
+        hop: "poll",
       });
     }
     const status = String((await readObject(poll, binding, "status"))["status"] ?? "").toUpperCase();
     if (status === "COMPLETED" || status === "SUCCEEDED" || status === "OK") {
-      const result = await deps.fetch(responseUrl, { headers });
+      const result = await tryFetch("result", binding, deps, job.responseUrl, { headers });
       if (!result.ok) {
         throw new HarnessError("media_provider_error", `${binding.provider}: result — HTTP ${String(result.status)}`, {
           provider: binding.provider,
           model: binding.model,
           status: result.status,
+          hop: "result",
         });
       }
       return await readObject(result, binding, "result");
@@ -634,24 +767,33 @@ async function queueTransport(
         provider: binding.provider,
         model: binding.model,
         status,
+        hop: "job",
       });
     }
-    await sleep(pollIntervalMs);
+    await sleep(interval);
+    interval = Math.min(maxIntervalMs, Math.round(interval * backoff));
   }
-  throw new HarnessError(
-    "media_provider_error",
-    `${binding.provider}: '${binding.model}' did not finish in ${String(pollAttempts)} polls`,
-    { provider: binding.provider, model: binding.model },
-  );
+}
+
+/** submit → poll → fetch, in one call. `submitBinding` + `awaitJob` split it in two. */
+async function queueTransport(
+  endpoint: string,
+  body: unknown,
+  headers: Record<string, string>,
+  binding: ModelBinding,
+  deps: BindingDeps,
+): Promise<Record<string, unknown>> {
+  const job = jobHandles(await post(endpoint, body, headers, binding, deps), endpoint, binding);
+  return await awaitJob(binding, job, deps);
 }
 
 async function downloadBytes(outcomeUrl: string, binding: ModelBinding, deps: BindingDeps): Promise<{ bytes: Uint8Array; mime: string }> {
-  const response = await deps.fetch(outcomeUrl);
+  const response = await tryFetch("download", binding, deps, outcomeUrl);
   if (!response.ok) {
     throw new HarnessError(
       "media_provider_error",
       `${binding.provider}: '${binding.model}' answered with a url that could not be fetched — HTTP ${String(response.status)}`,
-      { provider: binding.provider, model: binding.model, status: response.status },
+      { provider: binding.provider, model: binding.model, status: response.status, hop: "download" },
     );
   }
   const declared = response.headers.get("content-type") ?? "";

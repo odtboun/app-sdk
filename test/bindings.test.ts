@@ -14,6 +14,7 @@ import {
   mergeBindings,
   summarizeBindings,
   type BindingDeps,
+  DEFAULT_POLL_MAX_WAIT_MS,
   type ModelBinding,
 } from "../src/media/bindings.ts";
 import { DEFAULT_VIDEO_GENERATION_BINDING, DEFAULT_VIDEO_UNDERSTANDING_BINDING } from "../src/media/fal.ts";
@@ -272,10 +273,20 @@ test("queue transport is submit → poll → fetch, and a request_id is enough",
     return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
   }) as unknown as typeof fetch;
 
-  // A status that never completes is a provider error, not a hang.
+  // A status that never completes is a provider error, not a hang — and the deadline
+  // is a duration, so the message names the duration and the knob that sets it.
+  let clock = 0;
   await assert.rejects(
-    invokeBinding(binding, { prompt: "make it dusk", params: { duration: 4 } }, deps(fetchImpl, { pollAttempts: 2, sleep: async () => undefined })),
-    (e: unknown) => isHarnessError(e) && e.code === "media_provider_error" && /did not finish in 2 polls/.test(e.message),
+    invokeBinding(
+      binding,
+      { prompt: "make it dusk", params: { duration: 4 } },
+      deps(fetchImpl, { pollMaxWaitMs: 1_000, sleep: async () => { clock += 400; }, now: () => clock }),
+    ),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      e.code === "media_provider_error" &&
+      /did not finish within \d+ ms \(poll\.maxWaitMs = 1000\)/.test(e.message) &&
+      (e.detail["statusUrl"] as string).endsWith("/status"),
   );
 
   seen.length = 0;
@@ -549,5 +560,102 @@ test("the mock answers every capability through the same executor, with real byt
   const spoken = await harness.invoke?.("tts", { prompt: "hello there", params: { extras: { voice: "ada" } }, runId: "r4" });
   assert.equal(spoken?.mime, "audio/wav");
   assert.equal(spoken?.unit, "kchar");
+  harness.close?.();
+});
+
+test("a five-minute job completes on the default deadline", async () => {
+  // The measured case this replaces: a 280.1 s Kling Pro clip failed at ~51 s under
+  // 120 polls × 250 ms. With the deadline it finishes, and the clock is fake so the
+  // test still takes milliseconds.
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  let clock = 0;
+  let polls = 0;
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (init?.method === "POST") return new Response(JSON.stringify({ request_id: "req_long" }), { status: 200 });
+    if (url.endsWith("/status")) {
+      polls += 1;
+      return new Response(JSON.stringify({ status: clock < 280_000 ? "IN_PROGRESS" : "COMPLETED" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const outcome = await invokeBinding(
+    binding,
+    { prompt: "a slow shot", params: { duration: 5 } },
+    // 2 s per poll: 140 polls reach 280 s, well inside the 10-minute default.
+    deps(fetchImpl, { pollIntervalMs: 2_000, pollBackoff: 1, sleep: async () => { clock += 2_000; }, now: () => clock }),
+  );
+  assert.equal(outcome.url, "https://cdn.example/out.mp4");
+  assert.equal(clock, 280_000, "it waited the five minutes, on a fake clock");
+  assert.ok(polls > 100);
+  assert.equal(DEFAULT_POLL_MAX_WAIT_MS, 600_000, "the default ceiling is ten minutes");
+});
+
+test("an attempt cap is still honoured when a caller sets one", async () => {
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (init?.method === "POST") return new Response(JSON.stringify({ request_id: "req_cap" }), { status: 200 });
+    if (url.endsWith("/status")) return new Response(JSON.stringify({ status: "IN_PROGRESS" }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  await assert.rejects(
+    invokeBinding(
+      binding,
+      { prompt: "x" },
+      deps(fetchImpl, { pollAttempts: 3, sleep: async () => undefined }),
+    ),
+    /pollAttempts = 3/,
+  );
+});
+
+test("a transport failure names the hop and keeps the undici cause", async () => {
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  const fetchImpl = (async () => {
+    const error = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+    error.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+    throw error;
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(
+    invokeBinding(binding, { prompt: "x" }, deps(fetchImpl)),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      e.code === "media_provider_error" &&
+      /submit — fetch failed \(UND_ERR_CONNECT_TIMEOUT\)/.test(e.message) &&
+      // The cause survives, so a log aggregator can group on the real reason.
+      (e.cause as { cause?: { code?: string } } | undefined)?.cause?.code === "UND_ERR_CONNECT_TIMEOUT",
+  );
+});
+
+test("createHarness({ poll }) reaches invoke, and a per-call override wins", async () => {
+  // The defect this covers: the knobs existed on BindingDeps and invoke passed
+  // neither, so every media app silently inherited a ~50 s ceiling.
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  const never = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (init?.method === "POST") return new Response(JSON.stringify({ request_id: "req_none" }), { status: 200 });
+    if (url.endsWith("/status")) return new Response(JSON.stringify({ status: "IN_PROGRESS" }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "poll app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    mediaBindings: [binding],
+    mediaFetch: never,
+    env: { FAL_KEY: "test-key" },
+    poll: { maxWaitMs: 5_000, intervalMs: 40, backoff: 1 },
+  });
+  const invoke = harness.invoke;
+  assert.ok(invoke !== undefined);
+
+  // The call's 200 ms deadline wins over the harness's 5 s one.
+  await assert.rejects(
+    invoke.call(harness, "video", { prompt: "x", runId: "run_poll_1", poll: { maxWaitMs: 200 } }),
+    (e: unknown) => isHarnessError(e) && /poll\.maxWaitMs = 200\b/.test(e.message),
+  );
   harness.close?.();
 });
