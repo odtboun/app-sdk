@@ -275,6 +275,15 @@ export interface BlobStore {
   put?(id: string, data: Uint8Array): Promise<void> | void;
 }
 
+/**
+ * Bytes in, a reachable URL out. `bytes` is undefined when the attachment has no bytes
+ * in the blob store — return undefined then, or mint a URL some other way.
+ */
+export type Uploader = (
+  attachment: Attachment,
+  bytes: Uint8Array | undefined,
+) => Promise<string | undefined> | string | undefined;
+
 /** Turns a clip into image attachments. The caller's pipeline, never bundled. */
 export type FrameExtractor = (attachment: Attachment) => Promise<Attachment[]>;
 
@@ -860,6 +869,12 @@ export interface HarnessOptions {
   media?: MediaProvider;
   /** Where attachment bytes live. Required for inline (base64) providers. */
   blobs?: BlobStore;
+  /**
+   * Bytes → a URL a vendor can reach. A phone's photo has no public URL, so without
+   * this a media binding cannot take it (`falStorage()` is one implementation).
+   * Memoised per attachment id, so N invokes of one reference upload it once.
+   */
+  upload?: Uploader;
   /**
    * Video in, route one of three (docs/MEDIA.md §5). Supply a hook that turns a
    * clip into image attachments and it wins: the cheapest route, and the caller's

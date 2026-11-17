@@ -109,7 +109,8 @@ export interface BindingCtx {
 /** `fetch` is injected so the path is testable offline; `getUrl` mints a signed url (§4). */
 export interface BindingDeps {
   fetch: typeof fetch;
-  getUrl?: (attachment: Attachment) => string | undefined;
+  /** May be async: uploading bytes is I/O, and pretending otherwise leaks a promise. */
+  getUrl?: (attachment: Attachment) => string | undefined | Promise<string | undefined>;
   /** Where `auth.env` is read from. Default `process.env`. */
   env?: Record<string, string | undefined>;
   /**
@@ -479,10 +480,10 @@ function defaultMime(capability: ModelCapability): string {
 // The executor
 // ---------------------------------------------------------------------------
 
-function resolvedUrl(attachment: Attachment, deps: BindingDeps): string | undefined {
+async function resolvedUrl(attachment: Attachment, deps: BindingDeps): Promise<string | undefined> {
   const direct = attachment.url;
   if (nonEmpty(direct)) return direct;
-  const minted = deps.getUrl?.(attachment);
+  const minted = await deps.getUrl?.(attachment);
   return nonEmpty(minted) ? minted : undefined;
 }
 
@@ -815,7 +816,7 @@ export async function invokeBinding(
 
   const attachment = ctx.attachment;
   if (attachment !== undefined) {
-    const url = resolvedUrl(attachment, deps);
+    const url = await resolvedUrl(attachment, deps);
     if (url === undefined) {
       const field = attachmentField(binding, attachment.modality) ?? "a url field";
       throw new HarnessError(

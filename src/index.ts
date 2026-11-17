@@ -152,3 +152,4 @@ export { canonicalJson, normalizeText, sha256Hex, hashValue, estimateTokens } fr
 export { costMicroUsd, microToUsd, formatUsd, cacheHitRate, totalInputTokens, type Usage } from "./util/money.ts";
 
 export type * from "./types.ts";
+export { falStorage, type FalStorageOptions, type UploadedFile, type Uploader } from "./media/falstorage.ts";

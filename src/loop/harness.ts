@@ -47,6 +47,7 @@ import type {
   Tool,
   ToolResultRecord,
   ToolSchema,
+  Uploader,
   Contract,
   PollOptions,
 } from "../types.ts";
@@ -152,6 +153,8 @@ export class AppHarness implements Harness {
   private readonly appId: string;
   private readonly model: { default: string; scout?: string };
   private readonly poll: PollOptions | undefined;
+  /** Bytes → url, memoised: one reference sent to four models is one upload. */
+  private readonly urlFor: ((attachment: Attachment) => Promise<string | undefined>) | undefined;
   private readonly runtime: ToolRuntime;
   /** Media input/output. All optional: a text-only app pays nothing for them. */
   readonly media: MediaProvider | undefined;
@@ -226,6 +229,7 @@ export class AppHarness implements Harness {
     this.prefix = { hash: probe.appPrefix.hash, tokensEst: probe.appPrefix.tokensEst };
     this.runtime = buildToolRuntime(this.context, allTools, probe);
     this.poll = options.poll;
+    this.urlFor = options.upload === undefined ? undefined : this.makeUrlFor(options.upload);
   }
 
   /** Release the journal handle, if the store has one. */
@@ -1091,6 +1095,7 @@ export class AppHarness implements Harness {
           fetch: this.mediaFetch ?? globalThis.fetch,
           ...(this.mediaBaseUrl === undefined ? {} : { baseUrl: this.mediaBaseUrl }),
           env: this.env ?? process.env,
+          ...(this.urlFor === undefined ? {} : { getUrl: this.urlFor }),
           // A binding call is a download too: "bytes out" is the artifact, and an
           // id with no bytes behind it is not something a caller can show.
           download: true,
@@ -1418,6 +1423,20 @@ export class AppHarness implements Harness {
       ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
       ...(responseFormat === undefined ? {} : { responseFormat }),
       stream: true,
+    };
+  }
+
+  /** Wrap the caller's uploader: existing url first, bytes second, memoised by id. */
+  private makeUrlFor(upload: Uploader): (attachment: Attachment) => Promise<string | undefined> {
+    const cache = new Map<string, string>();
+    return async (attachment: Attachment): Promise<string | undefined> => {
+      if (attachment.url !== undefined && attachment.url !== "") return attachment.url;
+      const cached = cache.get(attachment.id);
+      if (cached !== undefined) return cached;
+      const bytes = await this.blobs?.get(attachment.id);
+      const url = await upload(attachment, bytes instanceof Uint8Array ? bytes : undefined);
+      if (url !== undefined && url !== "") cache.set(attachment.id, url);
+      return url;
     };
   }
 
