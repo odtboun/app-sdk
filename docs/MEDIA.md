@@ -197,12 +197,18 @@ recorded with the unit the provider bills in:
 
 | Operation | Unit | Example price |
 |---|---|---|
-| image generation | `image` | 3,000 µ$ per image |
+| image generation, per image | `image` | 3,000 µ$ per image |
+| image generation, per output megapixel (FLUX, Z-Image, Krea, Qwen Image — 231 of fal's endpoints) | `megapixel` | 3,000 µ$ per megapixel |
 | video generation (incl. video-to-video) | `second` | 40,000 µ$ per second |
 | video understanding | `second` of video | 2,000 µ$ per second (Fal lists $0.01 per 5 s) |
 | transcription | `minute` (audio) | 6,000 µ$ per minute |
 | speech synthesis | `kchar` | 15,000 µ$ per 1,000 characters |
 | a custom fal workflow / graph | `job` | 250,000 µ$ per run |
+
+`megapixel` exists because the cheapest image models do not bill per image: they bill per
+output megapixel, so a 1024×768 render is 0.786432 units, not 1. Before the call the estimate
+assumes 1 MP (or the request's `image_size`); the billed quantity comes from the produced
+artifact's own width and height, because that is what the vendor charged for.
 
 `job` exists because a custom graph bills **per run**, whatever it produces inside it (script,
 then speech, then video). It is how most multi-step media products on fal are built, and the

@@ -49,7 +49,7 @@ model you cannot configure.
 | `fields` | yes | Semantic input → request field name, or `{ "name": "image_urls", "array": true }` when the endpoint takes a list. Absent field = that input is not sent. |
 | `fields.extras` | no | Literal fields merged into every body (model pins, `enable_safety_checker`, language). |
 | `result_paths` | yes | Ordered dotted paths into the response; the first that resolves wins. A list, not a string, because vendors disagree (`{output}` vs `{text}`). |
-| `unit` | yes | `image`, `second`, `minute`, `kchar`, `job` — the unit the vendor bills in. `job` is a custom fal graph, which bills per run. |
+| `unit` | yes | `image`, `megapixel`, `second`, `minute`, `kchar`, `job` — the unit the vendor bills in. `megapixel` is FLUX/Z-Image/Krea (`$0.003/MP` for `flux/schnell`); `job` is a custom fal graph, which bills per run. |
 | `price_micros_per_unit` | yes | Integer micro-USD per unit. No float money anywhere. |
 
 `fields` keys are the fixed vocabulary: `prompt`, `video_url`, `image_url`, `audio_url`, `duration`,

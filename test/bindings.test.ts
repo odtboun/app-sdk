@@ -205,7 +205,7 @@ test("a binding that cannot be executed is rejected at load, naming the fix", ()
   const base = DEFAULT_VIDEO_UNDERSTANDING_BINDING;
   const cases: Array<[Partial<ModelBinding>, RegExp]> = [
     [{ transport: "websocket" as ModelBinding["transport"] }, /expected 'sync' or 'queue'/],
-    [{ unit: "token" as ModelBinding["unit"] }, /expected one of image, second, minute, kchar/],
+    [{ unit: "token" as ModelBinding["unit"] }, /expected one of image, megapixel, second, minute, kchar/],
     [{ price_micros_per_unit: 1.5 }, /non-negative integer/],
     [{ result_paths: [] }, /ordered, non-empty list/],
     [{ endpoint: "/relative/url" }, /not an absolute URL/],
@@ -934,4 +934,105 @@ test("a clip half the requested length fails here, not in AVPlayer", async () =>
   }) as unknown as typeof fetch;
   const outcome = await invokeBinding(videoBinding(), { prompt: "a clip", params: { duration_sec: 5 } }, deps(ok, { download: true }));
   assert.equal(outcome.quantity, 5);
+});
+
+// ---------------------------------------------------------------------------
+// Transport: connect failures retry, a response never does
+// ---------------------------------------------------------------------------
+
+function connectError(code: string): Error {
+  const e = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+  e.cause = { code };
+  return e;
+}
+
+test("a connect failure is retried, because the request never reached the vendor", async () => {
+  // Measured on a real integration: 5 of 12 live calls died on transport before they
+  // added retries, 0 of 30 after. Node's fetch gives up at a 10 s connect.
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  let attempts = 0;
+  let posts = 0;
+  const flaky = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    attempts += 1;
+    if (init?.method === "POST") posts += 1;
+    if (posts > 0 && attempts <= 2) throw connectError("UND_ERR_CONNECT_TIMEOUT");
+    if (init?.method === "POST") return new Response(JSON.stringify({ request_id: "req_r" }), { status: 200 });
+    const url = String(_input);
+    if (url.endsWith("/status")) return new Response(JSON.stringify({ status: "COMPLETED" }), { status: 200 });
+    return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const outcome = await invokeBinding(
+    binding,
+    { prompt: "x", params: { duration: 2 } },
+    deps(flaky, { sleep: async () => undefined, download: false }),
+  );
+  assert.equal(posts, 3, "two failed submits, then the real one");
+  assert.equal(attempts, 5, "and exactly one poll plus one result fetch, neither retried");
+  assert.equal(outcome.url, "https://cdn.example/out.mp4");
+});
+
+test("a connect failure that never recovers names the attempts, and a non-network error is not retried", async () => {
+  const binding: ModelBinding = { ...DEFAULT_VIDEO_GENERATION_BINDING, endpoint: "https://queue.example/kling" };
+  let dead = 0;
+  const unreachable = (async () => {
+    dead += 1;
+    throw connectError("UND_ERR_CONNECT_TIMEOUT");
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(
+    invokeBinding(binding, { prompt: "x" }, deps(unreachable, { sleep: async () => undefined })),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      /after 3 attempts/.test(e.message) &&
+      /nothing was sent to the model/.test(e.message) &&
+      e.detail["cause"] === "UND_ERR_CONNECT_TIMEOUT",
+  );
+  assert.equal(dead, 3, "three attempts, not one");
+
+  let plain = 0;
+  const broken = (async () => {
+    plain += 1;
+    throw new Error("something else entirely");
+  }) as unknown as typeof fetch;
+  await assert.rejects(invokeBinding(binding, { prompt: "x" }, deps(broken, { sleep: async () => undefined })));
+  assert.equal(plain, 1, "an error that is not a connect failure is not retried");
+});
+
+// ---------------------------------------------------------------------------
+// §8 The unit fal's cheapest image models actually bill in
+// ---------------------------------------------------------------------------
+
+test("per-megapixel billing reads the output's own pixels", async () => {
+  // fal-ai/flux/schnell is $0.003 per megapixel, not per image: 231 of fal's endpoints
+  // bill this way, and `image` could not express it.
+  const binding: ModelBinding = {
+    capability: "image",
+    provider: "fal",
+    model: "fal-ai/flux/schnell",
+    transport: "sync",
+    auth: { header: "", scheme: "", env: "" },
+    fields: { prompt: "prompt" },
+    result_paths: ["images.0.url"],
+    unit: "megapixel",
+    price_micros_per_unit: 3_000,
+  } as ModelBinding;
+
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(
+        JSON.stringify({ images: [{ url: "https://cdn.example/a.png", width: 1024, height: 768 }] }),
+        { status: 200 },
+      );
+    }
+    return new Response(new Uint8Array([0x89]), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const outcome = await invokeBinding(binding, { prompt: "a kettle" }, deps(fetchImpl, { download: false }));
+  assert.equal(Math.round(outcome.quantity * 1e6), 786_432, "1024 × 768 = 0.786432 MP");
+  assert.equal(outcome.costMicros, 2_359, "0.786432 × 3,000 µ$/MP");
+
+  // Before the call, the estimate assumes 1 MP unless the request names a size.
+  assert.equal(billedQuantity("megapixel", { prompt: "x" }), 1);
+  assert.equal(billedQuantity("megapixel", { prompt: "x", params: { image_size: { width: 2048, height: 1024 } } }), 2.097152);
 });

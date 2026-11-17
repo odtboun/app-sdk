@@ -759,7 +759,17 @@ function quantityOf(value: number): string {
 /** "1 image", "3 seconds", "0.05 minutes" — the unit, in the sentence a human reads. */
 function unitLabel(unit: BillingUnit, quantity: number): string {
   const [one, many]: [string, string] =
-    unit === "image" ? ["image", "images"] : unit === "second" ? ["second", "seconds"] : unit === "minute" ? ["minute", "minutes"] : ["kchar", "kchar"];
+    unit === "image"
+      ? ["image", "images"]
+      : unit === "megapixel"
+        ? ["megapixel", "megapixels"]
+        : unit === "second"
+          ? ["second", "seconds"]
+          : unit === "minute"
+            ? ["minute", "minutes"]
+            : unit === "job"
+              ? ["job", "jobs"]
+              : ["kchar", "kchar"];
   return quantity === 1 ? one : many;
 }
 

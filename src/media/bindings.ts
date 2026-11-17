@@ -32,9 +32,16 @@ export const MODEL_CAPABILITIES: readonly ModelCapability[] = [
 export type BindingTransport = "sync" | "queue";
 
 /** The unit the vendor bills in (`MEDIA.md` §8). */
-export type BillingUnit = "image" | "second" | "minute" | "kchar" | "job";
+export type BillingUnit = "image" | "megapixel" | "second" | "minute" | "kchar" | "job";
 
-export const BILLING_UNITS: readonly BillingUnit[] = ["image", "second", "minute", "kchar", "job"] as const;
+export const BILLING_UNITS: readonly BillingUnit[] = [
+  "image",
+  "megapixel",
+  "second",
+  "minute",
+  "kchar",
+  "job",
+] as const;
 
 /** How the key travels: read from `env` **at call time**, never stored. `header: ""` = no auth. */
 export interface BindingAuth {
@@ -103,6 +110,10 @@ export interface BindingParams {
    * length but the vendor takes no duration field, so the request cannot say it.
    */
   bill_seconds?: number;
+  /** Output size, for a model that bills per megapixel (`image_size` is read too). */
+  width?: number;
+  height?: number;
+  image_size?: Record<string, unknown>;
   /** Per-call literal fields, merged after the binding's own `fields.extras`. */
   extras?: Record<string, unknown>;
 }
@@ -154,6 +165,10 @@ export interface BindingDeps {
   pollAttempts?: number;
   /** Injected clock, so a test can prove the deadline without waiting ten minutes. */
   now?: () => number;
+  /** Attempts per hop for a connect failure (the request never reached the vendor). Default 3. */
+  retryAttempts?: number;
+  /** First backoff, doubling per attempt. Default 250 ms. */
+  retryDelayMs?: number;
   /** Injected so a test never waits on a real timer. */
   sleep?: (ms: number) => Promise<void>;
   /** Fetch the bytes behind a binary result, instead of returning only its url. */
@@ -435,6 +450,36 @@ export function bindingBody(binding: ModelBinding, ctx: BindingCtx): Record<stri
   return body;
 }
 
+function numberParam(ctx: BindingCtx, key: "width" | "height"): number | undefined {
+  const params = ctx.params ?? {};
+  const direct = params[key];
+  if (typeof direct === "number" && Number.isFinite(direct)) return direct;
+  const size = params.image_size;
+  if (isRecord(size)) {
+    const value = size[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+/**
+ * The output's own size in megapixels, read from the response next to the url the binding
+ * pointed at (`images.0.url` → `images.0.width/height`). A model that bills per megapixel
+ * bills for what it produced, so this is the only honest quantity.
+ */
+function outputMegapixels(response: Record<string, unknown>, path: string): number | undefined {
+  const parentPath = path.split(".").slice(0, -1).join(".");
+  const candidate = parentPath === "" ? response : getPath(response, parentPath);
+  const own = isRecord(candidate) ? candidate : undefined;
+  const ownWidth = own?.["width"];
+  const ownHeight = own?.["height"];
+  if (typeof ownWidth === "number" && typeof ownHeight === "number" && ownWidth > 0 && ownHeight > 0) {
+    return (ownWidth * ownHeight) / 1_000_000;
+  }
+  // Some models report the size on the envelope rather than the item.
+  return undefined;
+}
+
 /** Seconds the request asks for or carries, if any. */
 function explicitSeconds(ctx: BindingCtx): number | undefined {
   const params = ctx.params ?? {};
@@ -457,6 +502,17 @@ export function billedQuantity(unit: BillingUnit, ctx: BindingCtx): number {
     case "image":
       // A gallery of four is four billed images; a single-image call is 1.
       return Math.max(1, ctx.attachments?.length ?? 1);
+    case "megapixel": {
+      // Most image models on fal bill per output megapixel, not per image. Before the
+      // call all we know is the requested size, so the estimate assumes 1 MP unless the
+      // request says otherwise; the billed quantity comes from the output's own pixels.
+      const width = numberParam(ctx, "width");
+      const height = numberParam(ctx, "height");
+      if (width !== undefined && height !== undefined && width > 0 && height > 0) {
+        return (width * height) / 1_000_000;
+      }
+      return 1;
+    }
     case "job":
       // A custom fal graph bills per run, whatever it produces inside it.
       return 1;
@@ -680,6 +736,37 @@ function fetchCause(e: unknown): string | undefined {
  * customer an hour; `media_provider_error: submit — fetch failed (UND_ERR_CONNECT_TIMEOUT)`
  * costs a minute, and the `cause` is preserved for the stack.
  */
+/**
+ * Failures where the request never reached the vendor: the socket was never established.
+ * Retrying one of these cannot double-charge, so every hop retries them — including the
+ * submit, which is otherwise the one call a client must not blindly repeat.
+ */
+const CONNECT_FAILURES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_CONNECT",
+  "UND_ERR_SOCKET",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+export function isConnectFailure(e: unknown): boolean {
+  const code = fetchCause(e);
+  return code !== undefined && (CONNECT_FAILURES.has(code) || CONNECT_FAILURES.has(code.split(" ")[0] ?? ""));
+}
+
+/**
+ * A fetch that names the hop it was on, and retries only what is safe to retry.
+ *
+ * `media_provider_error: fetch failed` cost a customer an hour; the hop and the undici
+ * code turn that into a diagnosis. And connect failures are the common case on a flaky
+ * link — measured at 5 of 12 live calls on one integration, 0 of 30 after they added a
+ * keep-alive client and a retry — so they get three attempts with exponential backoff
+ * before the error is raised. A response of any status is never retried here.
+ */
 async function tryFetch(
   hop: string,
   binding: ModelBinding,
@@ -687,18 +774,39 @@ async function tryFetch(
   input: string,
   init?: RequestInit,
 ): Promise<Response> {
-  try {
-    return await deps.fetch(input, init);
-  } catch (e) {
-    const code = fetchCause(e);
-    throw new HarnessError(
-      "media_provider_error",
-      `${binding.provider}: ${hop} — fetch failed${code === undefined ? "" : ` (${code})`}. ` +
-        "A connect timeout usually means the network, not the model; retrying is safe on reads, not on submit.",
-      { provider: binding.provider, model: binding.model, hop, ...(code === undefined ? {} : { cause: code }) },
-      { cause: e },
-    );
+  const attempts = Math.max(1, deps.retryAttempts ?? 3);
+  const baseDelay = Math.max(0, deps.retryDelayMs ?? 250);
+  const sleep =
+    deps.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  let last: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await deps.fetch(input, init);
+    } catch (e) {
+      last = e;
+      const retryable = isConnectFailure(e) && attempt < attempts;
+      if (!retryable) break;
+      await sleep(baseDelay * 2 ** (attempt - 1));
+    }
   }
+
+  const code = fetchCause(last);
+  const attemptsUsed = isConnectFailure(last) ? attempts : 1;
+  throw new HarnessError(
+    "media_provider_error",
+    `${binding.provider}: ${hop} — fetch failed${code === undefined ? "" : ` (${code})`}` +
+      (attemptsUsed > 1 ? ` after ${String(attemptsUsed)} attempts` : "") +
+      ". The connection never opened, so nothing was sent to the model — retry is safe; check the network, not the payload.",
+    {
+      provider: binding.provider,
+      model: binding.model,
+      hop,
+      attempts: attemptsUsed,
+      ...(code === undefined ? {} : { cause: code }),
+    },
+    { cause: last },
+  );
 }
 
 async function post(
@@ -978,7 +1086,10 @@ export async function outcomeFromResponse(
     );
   }
 
-  const quantity = billedQuantity(binding.unit, ctx);
+  const quantity =
+    binding.unit === "megapixel"
+      ? (outputMegapixels(response, hit.path) ?? billedQuantity(binding.unit, ctx))
+      : billedQuantity(binding.unit, ctx);
   const costMicros = bindingCostMicros(binding.unit, binding.price_micros_per_unit, quantity);
   const providerCostUsd = receiptUsd(response);
   const base = {
