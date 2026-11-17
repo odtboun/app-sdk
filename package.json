@@ -48,7 +48,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "check": "npm run typecheck && npm test",
-    "pack": "npm run build && npm pack --dry-run"
+    "pack": "npm run build && npm pack --dry-run",
+    "prepare": "npm run build"
   },
   "dependencies": {},
   "devDependencies": {
