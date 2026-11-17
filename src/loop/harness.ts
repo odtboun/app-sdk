@@ -6,6 +6,7 @@ import { VERSION } from "../version.ts";
 import { HarnessError, isHarnessError } from "../errors.ts";
 import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
 import {
+  BILLING_UNITS,
   assertBinding,
   billedQuantity,
   bindingCostMicros,
@@ -64,6 +65,10 @@ import type {
   Budget,
   DownloadPolicy,
   InvokeEstimate,
+  InvokeAllItem,
+  InvokeAllRequest,
+  InvokeAllResult,
+  UsageSummary,
 } from "../types.ts";
 import { estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
@@ -1356,6 +1361,217 @@ export class AppHarness implements Harness {
     return out;
   }
 
+  /**
+   * N media steps in one run. A gallery is "one prompt, four images", and four
+   * independent `invoke` calls means four runs, four ceilings and no single row that
+   * answers "what did this gallery cost".
+   *
+   * Each item is its own journaled step (a negative step number, like `invoke`), so a
+   * retry replays the ones that finished and pays only for the rest. The concurrency cap
+   * defaults to 2: media jobs are slow, and eight parallel submits to one queue finish
+   * later than two.
+   */
+  async invokeAll(capability: ModelCapability, request: InvokeAllRequest = {}): Promise<InvokeAllResult> {
+    const count = Math.max(1, Math.floor(request.count ?? 1));
+    const concurrency = Math.max(1, Math.min(count, Math.floor(request.concurrency ?? 2)));
+    const binding = request.binding ?? bindingFor(this.bindings, capability);
+    if (binding === undefined) {
+      throw new HarnessError("media_unsupported", `no binding for '${capability}': pass \`mediaBindings\` to createHarness`, { capability });
+    }
+    assertBinding(binding);
+    const runId = request.runId ?? randomUUID();
+    const attachments = request.attachments ?? (request.attachment === undefined ? [] : [request.attachment]);
+    const ctx: BindingCtx = {
+      ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
+      ...(attachments[0] === undefined ? {} : { attachment: attachments[0] }),
+      ...(attachments.length > 1 ? { attachments } : {}),
+      ...(request.params === undefined ? {} : { params: request.params }),
+    };
+    const perItem = this.estimate(capability, request);
+
+    // One ceiling for the whole gallery, checked once. `count` images are `count`
+    // times the estimate, and the caller can see that number before anything runs.
+    const ceiling = request.budget?.maxCostUsd ?? this.budget?.maxCostUsd;
+    const totalEstimateMicros = perItem.costMicros * count;
+    if (ceiling !== undefined) {
+      const ceilingMicros = Math.round(Math.max(0, ceiling) * 1_000_000);
+      if (totalEstimateMicros > ceilingMicros) {
+        throw new HarnessError(
+          "budget_exceeded",
+          `budget_exceeded: ${String(count)} × '${capability}' is estimated at $${microToUsd(totalEstimateMicros).toFixed(4)}, ` +
+            `over the $${Math.max(0, ceiling).toFixed(4)} ceiling. Nothing was sent.`,
+          { capability, count, estimateMicros: totalEstimateMicros, ceilingMicros },
+        );
+      }
+    }
+
+    const prior = await this.store.getRun(runId);
+    if (prior === null) {
+      await this.store.createRun({
+        runId,
+        appId: this.appId,
+        shape: "media",
+        trigger: "user",
+        inputHash: hashValue({ capability, prompt: request.prompt, attachments: attachments.map((a: Attachment) => a.id), count }),
+        appPrefixHash: this.prefix.hash,
+        userBlockHash: null,
+        prefixTokensEst: this.prefix.tokensEst,
+        model: binding.model,
+        startedAt: this.now(),
+        configHash: this.context.configHash,
+      });
+      await this.store.appendEvents(
+        runId,
+        [{ t: "run.start", runId, shape: "media", trigger: "user", appPrefixHash: this.prefix.hash, userBlockHash: null }],
+        this.now(),
+      );
+    }
+
+    const deps = this.mediaDeps(request);
+    const indexes = Array.from({ length: count }, (_, index) => index);
+
+    const items = await mapWithConcurrency(indexes, concurrency, async (index): Promise<InvokeAllItem> => {
+      const baseArgs = {
+        capability,
+        provider: binding.provider,
+        model: binding.model,
+        prompt: request.prompt,
+        attachment: attachments[0]?.id,
+        ...(attachments.length > 1 ? { attachments: attachments.map((a: Attachment) => a.id) } : {}),
+        params: request.params,
+        ...(count > 1 ? { index } : {}),
+      };
+      const step = INVOKE_STEP - index;
+      const key = idempotencyKey(runId, step, MODEL_INVOKE, baseArgs);
+      const callId = `invoke_${key.slice(0, 8)}`;
+      const startedAt = this.now();
+
+      const recorded = prior?.results.find((result) => result.idempotencyKey === key && result.ok);
+      if (recorded !== undefined && isInvokeOutput(recorded.output)) {
+        if (isPendingOutput(recorded.output)) {
+          try {
+            const prepared = await prepareInvoke(binding, ctx, deps);
+            const response = await awaitJob(binding, recorded.output.job, deps);
+            const outcome = await outcomeFromResponse(prepared, response, deps);
+            const value = await this.recordItem({
+              runId, key, callId, capability, attachment: ctx.attachment, outcome,
+              estimateMicros: recorded.output.estimateMicros ?? recorded.output.costMicros, startedAt, replayed: false,
+            });
+            return { ok: true, index, value: value.result };
+          } catch (e) {
+            const failure = isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+            return { ok: false, index, error: { code: failure.code, message: failure.message } };
+          }
+        }
+        return { ok: true, index, value: { ...toInvokeResult(recorded.output, runId), replayed: true } };
+      }
+
+      await this.store.putIntent({
+        runId, step, callId, tool: MODEL_INVOKE, args: baseArgs,
+        argsHash: hashValue(baseArgs), idempotencyKey: key, createdAt: this.now(),
+      });
+
+      try {
+        const prepared = await prepareInvoke(binding, ctx, deps);
+        const response =
+          binding.transport === "queue"
+            ? await awaitJob(binding, await submitInvoke(prepared, deps), deps)
+            : await this.syncCall(prepared, deps);
+        const outcome = await outcomeFromResponse(prepared, response, deps);
+        const value = await this.recordItem({
+          runId, key, callId, capability, attachment: ctx.attachment, outcome,
+          estimateMicros: perItem.costMicros, startedAt, replayed: false,
+        });
+        return { ok: true, index, value: value.result };
+      } catch (e) {
+        const failure = isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+        // The failure is journaled against its own step, so a retry does not repeat it
+        // silently and does repeat the work.
+        await this.store.putResult({
+          runId, step, callId, tool: MODEL_INVOKE, ok: false, error: failure.code,
+          idempotencyKey: key, durationMs: this.now() - startedAt, createdAt: this.now(),
+        });
+        return { ok: false, index, error: { code: failure.code, message: failure.message } };
+      }
+    });
+
+    const succeeded = items.filter((item) => item.ok);
+    const failed = items.length - succeeded.length;
+    const totalCostMicros = succeeded.reduce((sum, item) => sum + (item.ok ? item.value.costMicros : 0), 0);
+    const summary: InvokeAllResult = {
+      runId,
+      items,
+      succeeded: succeeded.length,
+      failed,
+      totalCostMicros,
+      replayed: items.every((item) => item.ok && item.value.replayed === true),
+    };
+
+    // Partial failure is a run-level outcome: the journal says which items landed, and
+    // the run says the batch did not. Guessing a "partial" status would hide it from
+    // every caller that checks for "error".
+    const firstError = items.find((item) => !item.ok);
+    const status = failed === 0 ? "ok" : "error";
+    const reason = failed === 0 ? undefined : failed === items.length ? (firstError?.ok === false ? firstError.error.code : "media_provider_error") : "media_partial";
+    await this.store.appendEvents(
+      runId,
+      [{ t: "run.end", status, ...(reason === undefined ? {} : { reason }), output: summary }],
+      this.now(),
+    );
+    await this.store.finishRun(runId, {
+      status,
+      ...(reason === undefined ? {} : { reason }),
+      output: summary,
+      endedAt: this.now(),
+    });
+    return summary;
+  }
+
+  /**
+   * What the journal says was spent. A media app's quotas are unit-shaped — "20 images
+   * and 40 seconds per user per day" — and the rows to answer that are already written;
+   * this is the read.
+   */
+  async usage(opts: { since?: number; userId?: string; limit?: number } = {}): Promise<UsageSummary> {
+    const runs = await this.store.listRuns({ limit: opts.limit ?? 200 });
+    const units: Record<string, number> = Object.fromEntries(BILLING_UNITS.map((unit) => [unit, 0]));
+    const tokens = { in: 0, out: 0, cacheRead: 0, cacheWrite: 0 };
+    let mediaCostMicros = 0;
+    let llmCostMicros = 0;
+    let counted = 0;
+
+    for (const run of runs) {
+      if (opts.userId !== undefined && run.userId !== opts.userId) continue;
+      if (opts.since !== undefined && run.startedAt < opts.since) continue;
+      const record = await this.store.getRun(run.runId);
+      if (record === null) continue;
+      counted += 1;
+      for (const result of record.results) {
+        if (!result.ok || !isInvokeOutput(result.output) || isPendingOutput(result.output)) continue;
+        units[result.output.unit] = (units[result.output.unit] ?? 0) + result.output.quantity;
+        mediaCostMicros += result.output.costMicros;
+      }
+      for (const step of record.steps) {
+        llmCostMicros += step.costMicroUsd;
+        tokens.in += step.tokensIn;
+        tokens.out += step.tokensOut;
+        tokens.cacheRead += step.cacheReadTokens;
+        tokens.cacheWrite += step.cacheWriteTokens;
+      }
+    }
+
+    return {
+      runs: counted,
+      ...(opts.since === undefined ? {} : { since: opts.since }),
+      ...(opts.userId === undefined ? {} : { userId: opts.userId }),
+      units,
+      mediaCostMicros,
+      llmCostMicros,
+      costMicros: mediaCostMicros + llmCostMicros,
+      tokens,
+    };
+  }
+
   /** A sync binding: one POST, the answer in the response. */
   private async syncCall(prepared: PreparedInvoke, deps: BindingDeps): Promise<Record<string, unknown>> {
     const response = await deps.fetch(prepared.endpoint, {
@@ -1429,17 +1645,19 @@ export class AppHarness implements Harness {
   }
 
   /** One place turns an outcome into journal rows, events and a result. */
-  private async recordOutcome(p: {
-    runId: string;
-    key: string;
-    callId: string;
-    capability: ModelCapability;
-    attachment: Attachment | undefined;
-    outcome: BindingOutcome;
-    estimateMicros: number;
-    startedAt: number;
-    replayed: boolean;
-  }): Promise<InvokeResult> {
+  private async recordOutcome(p: RecordOutcome): Promise<InvokeResult> {
+    const value = await this.recordItem(p);
+    const output = value.output as InvokeOutputRecord;
+    await this.store.appendEvents(p.runId, [{ t: "run.end", status: "ok", output }], this.now());
+    await this.store.finishRun(p.runId, { status: "ok", output, endedAt: this.now() });
+    return value.result;
+  }
+
+  /**
+   * The item half: result row plus the money event, and never the run's ending. A
+   * gallery has several items and one ending.
+   */
+  private async recordItem(p: RecordOutcome): Promise<{ result: InvokeResult; output: InvokeOutputRecord }> {
     const { runId, key, callId, capability, attachment, outcome, estimateMicros } = p;
 
     // Bytes never enter the journal: the artifact id does, and the bytes go where
@@ -1494,11 +1712,8 @@ export class AppHarness implements Harness {
         },
       });
     }
-    events.push({ t: "run.end", status: "ok", output });
     await this.store.appendEvents(runId, events, this.now());
-    await this.store.finishRun(runId, { status: "ok", output, endedAt: this.now() });
-
-    return { ...toInvokeResult(output, runId), replayed: p.replayed };
+    return { result: { ...toInvokeResult(output, runId), replayed: p.replayed }, output };
   }
   // -------------------------------------------------------------------------
 
@@ -1980,6 +2195,18 @@ interface InvokeOutputRecord {
   artifactId?: string;
   mime?: string;
   url?: string;
+}
+
+interface RecordOutcome {
+  runId: string;
+  key: string;
+  callId: string;
+  capability: ModelCapability;
+  attachment: Attachment | undefined;
+  outcome: BindingOutcome;
+  estimateMicros: number;
+  startedAt: number;
+  replayed: boolean;
 }
 
 /**

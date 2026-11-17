@@ -267,6 +267,40 @@ export interface InvokeRequest {
  * cost. The runtime's wire form is snake_case (`artifact_id`, `cost_micros`);
  * this is its TypeScript spelling (§12 of `docs/MEDIA.md`).
  */
+/** Several media steps in one run: one journal row for what a gallery cost. */
+export interface InvokeAllRequest extends InvokeRequest {
+  /** How many. Default 1. */
+  count?: number;
+  /** How many at once. Default 2 — media jobs are slow, and the cap is the point. */
+  concurrency?: number;
+}
+
+export type InvokeAllItem =
+  | { ok: true; index: number; value: InvokeResult }
+  | { ok: false; index: number; error: { code: string; message: string } };
+
+export interface InvokeAllResult {
+  runId: string;
+  items: InvokeAllItem[];
+  succeeded: number;
+  failed: number;
+  totalCostMicros: number;
+  /** True when every item was served from the journal. */
+  replayed: boolean;
+}
+
+/** What the journal says was spent, by unit — a media app's quotas are unit-shaped. */
+export interface UsageSummary {
+  runs: number;
+  since?: number;
+  userId?: string;
+  units: Record<string, number>;
+  mediaCostMicros: number;
+  llmCostMicros: number;
+  costMicros: number;
+  tokens: { in: number; out: number; cacheRead: number; cacheWrite: number };
+}
+
 /** What a run is doing, from the journal. */
 export interface RunStatusView {
   runId: string;
@@ -994,6 +1028,10 @@ export interface Harness {
   invoke?(capability: ModelCapability, request?: InvokeRequest): Promise<InvokeResult>;
   /** What a call will cost, computed before it is sent. */
   estimate?(capability: ModelCapability, request?: InvokeRequest): InvokeEstimate;
+  /** N media steps in one run, with a concurrency cap and one ceiling. */
+  invokeAll?(capability: ModelCapability, request?: InvokeAllRequest): Promise<InvokeAllResult>;
+  /** What the journal says was spent, by unit. */
+  usage?(opts?: { since?: number; userId?: string; limit?: number }): Promise<UsageSummary>;
   /** What a run is doing — `pending` means submitted and not awaited by anyone. */
   runStatus?(runId: string): Promise<RunStatusView>;
   /** Every submitted job nothing has finished. */
