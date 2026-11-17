@@ -31,9 +31,9 @@ export const MODEL_CAPABILITIES: readonly ModelCapability[] = [
 export type BindingTransport = "sync" | "queue";
 
 /** The unit the vendor bills in (`MEDIA.md` §8). */
-export type BillingUnit = "image" | "second" | "minute" | "kchar";
+export type BillingUnit = "image" | "second" | "minute" | "kchar" | "job";
 
-export const BILLING_UNITS: readonly BillingUnit[] = ["image", "second", "minute", "kchar"] as const;
+export const BILLING_UNITS: readonly BillingUnit[] = ["image", "second", "minute", "kchar", "job"] as const;
 
 /** How the key travels: read from `env` **at call time**, never stored. `header: ""` = no auth. */
 export interface BindingAuth {
@@ -48,15 +48,23 @@ export interface BindingAuth {
  * Semantic input → request field name. The keys are a fixed vocabulary: anything
  * else is `extras`, and an input derived from an attachment is bespoke code.
  */
+/**
+ * One semantic input, mapped to a request field. A plain string is the common case.
+ * The object form exists because some endpoints take an ARRAY of urls —
+ * Gemini's edit endpoint wants `image_urls: [..]`, and sending a bare string there is
+ * an HTTP 422 *after* the upload and the queue, i.e. after the money.
+ */
+export type FieldMapping = string | { name: string; array?: boolean };
+
 export interface BindingFields {
-  prompt?: string;
-  video_url?: string;
-  image_url?: string;
-  audio_url?: string;
-  duration?: string;
-  aspect?: string;
+  prompt?: FieldMapping;
+  video_url?: FieldMapping;
+  image_url?: FieldMapping;
+  audio_url?: FieldMapping;
+  duration?: FieldMapping;
+  aspect?: FieldMapping;
   /** video understanding's `detailed_analysis`-style toggle. */
-  detailed?: string;
+  detailed?: FieldMapping;
   /** Literal fields merged into every body (model pins, language, safety flags). */
   extras?: Record<string, unknown>;
 }
@@ -103,6 +111,12 @@ export interface BindingCtx {
   prompt?: string;
   /** `image`, `audio` or `video`, with a reachable `url` (or one `deps.getUrl` can mint). */
   attachment?: Attachment;
+  /**
+   * Every input, in order. `attachment` is `attachments[0]` when this is set, so an
+   * existing single-input call keeps working and a multi-reference edit becomes
+   * possible without a second code path.
+   */
+  attachments?: Attachment[];
   params?: BindingParams;
 }
 
@@ -151,6 +165,12 @@ export interface BindingOutcome {
   text?: string;
   /** The bytes, when `deps.download` is on and the vendor answered with a url. */
   bytes?: Uint8Array;
+  /**
+   * What the vendor says it billed, in USD, when its response says. `costMicros` is our
+   * estimate from the binding's price; on a router or a custom graph the two differ, and
+   * the invoice is the one a customer argues with.
+   */
+  providerCostUsd?: number;
   mime?: string;
   /** The vendor's own url for the result (the artifact's address, not its id). */
   url?: string;
@@ -198,7 +218,19 @@ const INPUT: Record<ModelCapability, { modalities: Modality[]; required: boolean
 };
 
 /** Which body field receives an attachment of this modality, if the binding maps it. */
-function attachmentField(binding: ModelBinding, modality: Modality): string | undefined {
+/** The request field name, whichever mapping form was written. */
+export function fieldName(mapping: FieldMapping | undefined): string | undefined {
+  if (mapping === undefined) return undefined;
+  if (typeof mapping === "string") return mapping;
+  return mapping.name;
+}
+
+/** True when this input is a list on the wire (`image_urls: [..]`). */
+export function fieldIsArray(mapping: FieldMapping | undefined): boolean {
+  return typeof mapping === "object" && mapping !== undefined && mapping.array === true;
+}
+
+function attachmentField(binding: ModelBinding, modality: Modality): FieldMapping | undefined {
   if (modality === "video") return binding.fields.video_url;
   if (modality === "image") return binding.fields.image_url;
   return binding.fields.audio_url;
@@ -214,6 +246,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function nonEmpty(value: unknown): boolean {
   return typeof value === "string" && value.trim() !== "";
+}
+
+/** `{ name, array? }` — the array form of a field mapping. */
+function isFieldObject(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (!nonEmpty(value["name"])) return false;
+  const array = value["array"];
+  return array === undefined || typeof array === "boolean";
 }
 
 function describe(binding: Partial<ModelBinding>): string {
@@ -279,11 +319,12 @@ export function assertBinding(binding: ModelBinding): ModelBinding {
     });
   }
   for (const [name, field] of Object.entries(binding.fields)) {
-    const ok = name === "extras" ? isRecord(field) : field === undefined || nonEmpty(field);
+    const ok =
+      name === "extras" ? isRecord(field) : field === undefined || nonEmpty(field) || isFieldObject(field);
     if (!ok) {
       throw new HarnessError(
         "config_invalid",
-        `binding ${describe(binding)}: \`fields.${name}\` must be a request field name (a non-empty string)${name === "extras" ? " or an object of literal fields" : ""}; omit it when the model takes no such input`,
+        `binding ${describe(binding)}: \`fields.${name}\` must be a request field name (a non-empty string) or \`{ "name": "image_urls", "array": true }\`${name === "extras" ? ", or an object of literal fields" : ""}; omit it when the model takes no such input`,
         { provider: binding.provider, model: binding.model, field: name },
       );
     }
@@ -366,14 +407,27 @@ export function bindingBody(binding: ModelBinding, ctx: BindingCtx): Record<stri
   const params = ctx.params ?? {};
   const body: Record<string, unknown> = {};
 
-  put(body, fields.prompt, ctx.prompt);
-  if (ctx.attachment !== undefined) {
-    put(body, attachmentField(binding, ctx.attachment.modality), ctx.attachment.url);
+  put(body, fieldName(fields.prompt), ctx.prompt);
+  const inputs = ctx.attachments ?? (ctx.attachment === undefined ? [] : [ctx.attachment]);
+  const primary = inputs[0];
+  if (primary !== undefined) {
+    const mapping = attachmentField(binding, primary.modality);
+    const name = fieldName(mapping);
+    if (fieldIsArray(mapping)) {
+      // Order is the caller's order: reference one is the subject, the rest are style.
+      const urls = inputs
+        .filter((input) => input.modality === primary.modality)
+        .map((input) => input.url)
+        .filter((url): url is string => nonEmpty(url));
+      if (urls.length > 0) put(body, name, urls);
+    } else {
+      put(body, name, primary.url);
+    }
   }
-  put(body, fields.duration, params.duration ?? params.duration_sec);
-  put(body, fields.aspect, params.aspect);
+  put(body, fieldName(fields.duration), params.duration ?? params.duration_sec);
+  put(body, fieldName(fields.aspect), params.aspect);
   // A pass, not a value: `detailed: false` is the absence of the field.
-  put(body, fields.detailed, params.detailed === true ? true : undefined);
+  put(body, fieldName(fields.detailed), params.detailed === true ? true : undefined);
 
   for (const [key, value] of Object.entries(fields.extras ?? {})) put(body, key, value);
   for (const [key, value] of Object.entries(params.extras ?? {})) put(body, key, value);
@@ -400,6 +454,10 @@ export function billedQuantity(unit: BillingUnit, ctx: BindingCtx): number {
   const known = attachment?.duration_ms !== undefined && attachment.duration_ms > 0 ? attachment.duration_ms : undefined;
   switch (unit) {
     case "image":
+      // A gallery of four is four billed images; a single-image call is 1.
+      return Math.max(1, ctx.attachments?.length ?? 1);
+    case "job":
+      // A custom fal graph bills per run, whatever it produces inside it.
       return 1;
     case "second": {
       const seconds = explicitSeconds(ctx);
@@ -423,6 +481,20 @@ export function bindingCostMicros(unit: BillingUnit, priceMicrosPerUnit: number,
     throw new HarnessError("config_invalid", `cannot price '${String(unit)}'; expected one of ${BILLING_UNITS.join(", ")}`);
   }
   return Math.round(Math.max(0, quantity) * priceMicrosPerUnit);
+}
+
+/**
+ * The vendor's own receipt: `usage.cost` (OpenRouter, and fal workflows that bill
+ * through a proxy) or a top-level `cost`. Absent when the vendor does not say, which is
+ * different from zero — a false zero in a cost report is worse than a null.
+ */
+function receiptUsd(response: Record<string, unknown>): number | undefined {
+  const usage = response["usage"];
+  const candidates = [isRecord(usage) ? usage["cost"] : undefined, response["cost"]];
+  for (const candidate of candidates) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0) return candidate;
+  }
+  return undefined;
 }
 
 /** A dotted path read with array indices: `images.0.url`, `data.text`, `output`. */
@@ -490,9 +562,9 @@ async function resolvedUrl(attachment: Attachment, deps: BindingDeps): Promise<s
 /** §3, before the first fetch: wrong or missing modality is a typed error, not a 400. */
 function assertInput(binding: ModelBinding, ctx: BindingCtx): void {
   const rule = INPUT[binding.capability];
-  const attachment = ctx.attachment;
+  const attachments = ctx.attachments ?? (ctx.attachment === undefined ? [] : [ctx.attachment]);
 
-  if (attachment === undefined) {
+  if (attachments.length === 0) {
     if (!rule.required) return;
     throw new HarnessError(
       "media_invalid",
@@ -501,25 +573,43 @@ function assertInput(binding: ModelBinding, ctx: BindingCtx): void {
     );
   }
 
+  // Text-only capability given an input: say how many arrived, because "I passed five
+  // references" and "I passed one" are different bugs for whoever reads the log.
   if (rule.modalities.length === 0) {
+    const count = attachments.length === 1 ? `a ${attachments[0]?.modality ?? "media"}` : `${String(attachments.length)} ${attachments[0]?.modality ?? "media"}`;
     throw new HarnessError(
       "media_invalid",
-      `binding ${describe(binding)} is '${binding.capability}' and takes text, not a ${attachment.modality} ('${attachment.id}')`,
-      { id: attachment.id, modality: attachment.modality, capability: binding.capability },
+      `binding ${describe(binding)} is '${binding.capability}' and takes text, not ${count} attachment`,
+      { ids: attachments.map((a) => a.id), capability: binding.capability },
     );
   }
-  if (!rule.modalities.includes(attachment.modality)) {
-    throw new HarnessError(
-      "media_invalid",
-      `binding ${describe(binding)} is '${binding.capability}' and takes ${rule.modalities.join("/")}, not ${attachment.modality} ('${attachment.id}')`,
-      { id: attachment.id, modality: attachment.modality, capability: binding.capability },
-    );
+
+  for (const input of attachments) {
+    if (!rule.modalities.includes(input.modality)) {
+      throw new HarnessError(
+        "media_invalid",
+        `binding ${describe(binding)} is '${binding.capability}' and takes ${rule.modalities.join("/")}, not ${input.modality} ('${input.id}')`,
+        { id: input.id, modality: input.modality, capability: binding.capability },
+      );
+    }
   }
-  if (!nonEmpty(attachmentField(binding, attachment.modality))) {
+
+  const mapped = attachmentField(binding, attachments[0]!.modality);
+  if (!nonEmpty(fieldName(mapped))) {
     throw new HarnessError(
       "config_invalid",
-      `binding ${describe(binding)} receives a ${attachment.modality} but maps no field for it; add \`fields.${rule.field}\``,
-      { provider: binding.provider, model: binding.model, modality: attachment.modality },
+      `binding ${describe(binding)} receives a ${attachments[0]!.modality} but maps no field for it; add \`fields.${rule.field}\``,
+      { provider: binding.provider, model: binding.model, modality: attachments[0]!.modality },
+    );
+  }
+  // An array field with one input is legal (an array of one), but a caller who passes
+  // five references to a scalar field is silently losing four of them.
+  if (attachments.length > 1 && !fieldIsArray(mapped)) {
+    throw new HarnessError(
+      "config_invalid",
+      `binding ${describe(binding)} received ${String(attachments.length)} ${attachments[0]!.modality} inputs but \`fields.${rule.field}\` is a single field. ` +
+        `Map it as an array — \`{ "name": "image_urls", "array": true }\` — or pass one attachment; sending a scalar would drop ${String(attachments.length - 1)} of them.`,
+      { provider: binding.provider, model: binding.model, passed: attachments.length, field: rule.field },
     );
   }
 }
@@ -814,19 +904,23 @@ export async function invokeBinding(
   assertBinding(binding);
   assertInput(binding, ctx);
 
-  const attachment = ctx.attachment;
-  if (attachment !== undefined) {
-    const url = await resolvedUrl(attachment, deps);
-    if (url === undefined) {
-      const field = attachmentField(binding, attachment.modality) ?? "a url field";
-      throw new HarnessError(
-        "media_invalid",
-        `binding ${describe(binding)} needs a reachable URL for '${attachment.id}': ${attachment.modality} has none. ` +
-          `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${attachment.modality} (the runtime mints a signed artifact URL) and pass \`url\`, or supply \`getUrl\`.`,
-        { id: attachment.id, modality: attachment.modality, provider: binding.provider, fetched: 0 },
-      );
+  const inputs = ctx.attachments ?? (ctx.attachment === undefined ? [] : [ctx.attachment]);
+  if (inputs.length > 0) {
+    const resolved: Attachment[] = [];
+    for (const input of inputs) {
+      const url = await resolvedUrl(input, deps);
+      if (url === undefined) {
+        const field = fieldName(attachmentField(binding, input.modality)) ?? "a url field";
+        throw new HarnessError(
+          "media_invalid",
+          `binding ${describe(binding)} needs a reachable URL for '${input.id}': ${input.modality} has none. ` +
+            `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${input.modality} (the runtime mints a signed artifact URL) and pass \`url\`, give the harness an \`upload\` hook, or supply \`getUrl\`.`,
+          { id: input.id, modality: input.modality, provider: binding.provider, fetched: 0 },
+        );
+      }
+      resolved.push(url === input.url ? input : { ...input, url });
     }
-    ctx = { ...ctx, attachment: { ...attachment, url } };
+    ctx = { ...ctx, attachments: resolved, attachment: resolved[0] };
   }
 
   const body = bindingBody(binding, ctx);
@@ -848,7 +942,9 @@ export async function invokeBinding(
 
   const quantity = billedQuantity(binding.unit, ctx);
   const costMicros = bindingCostMicros(binding.unit, binding.price_micros_per_unit, quantity);
+  const providerCostUsd = receiptUsd(response);
   const base = {
+    ...(providerCostUsd === undefined ? {} : { providerCostUsd }),
     provider: binding.provider,
     model: binding.model,
     unit: binding.unit,

@@ -231,6 +231,11 @@ export interface MediaProvider {
 export interface InvokeRequest {
   prompt?: string;
   attachment?: Attachment;
+  /**
+   * Several inputs, in order — a multi-reference edit sends all of them when the
+   * binding maps an array field. `attachment` is `attachments[0]` when both are set.
+   */
+  attachments?: Attachment[];
   params?: BindingParams;
   /** Resume a previous invoke: same id, same args, no second charge. */
   runId?: string;
@@ -254,6 +259,8 @@ export interface InvokeResult {
   /** How many units were billed: images, seconds, minutes or thousands of characters. */
   quantity: number;
   costMicros: number;
+  /** The vendor's own receipt, when it returned one. Never a substitute for `costMicros`. */
+  providerCostUsd?: number;
   /** Present when the model answers text. */
   text?: string;
   /** Present when it answers bytes: the artifact id the bytes were stored under. */

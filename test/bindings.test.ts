@@ -7,7 +7,9 @@ import { createHarness } from "../src/loop/harness.ts";
 import { memoryBlobStore } from "../src/media/blobs.ts";
 import {
   assertBinding,
+  billedQuantity,
   bindingBody,
+  bindingCostMicros,
   firstResultPath,
   getPath,
   invokeBinding,
@@ -657,5 +659,104 @@ test("createHarness({ poll }) reaches invoke, and a per-call override wins", asy
     invoke.call(harness, "video", { prompt: "x", runId: "run_poll_1", poll: { maxWaitMs: 200 } }),
     (e: unknown) => isHarnessError(e) && /poll\.maxWaitMs = 200\b/.test(e.message),
   );
+  harness.close?.();
+});
+
+// ---------------------------------------------------------------------------
+// §3.3 Several references: an array field, in the caller's order
+// ---------------------------------------------------------------------------
+
+const REF_A: Attachment = { id: "att_a", modality: "image", mime: "image/png", url: "https://cdn.example/a.png" };
+const REF_B: Attachment = { id: "att_b", modality: "image", mime: "image/png", url: "https://cdn.example/b.png" };
+
+function editBinding(overrides: Partial<ModelBinding> = {}): ModelBinding {
+  return {
+    capability: "image",
+    provider: "acme",
+    model: "acme/edit",
+    transport: "sync",
+    auth: { header: "", scheme: "", env: "" },
+    fields: { prompt: "prompt", image_url: "image_url" },
+    result_paths: ["images.0.url"],
+    unit: "image",
+    price_micros_per_unit: 40_000,
+    ...overrides,
+  } as ModelBinding;
+}
+
+test("an array field sends every reference, in order", () => {
+  // Gemini's edit endpoint takes `image_urls: [..]`; a bare string there is a 422
+  // after the upload and the queue, which is money already spent.
+  const binding = editBinding({ fields: { prompt: "prompt", image_url: { name: "image_urls", array: true } } });
+  const body = bindingBody(binding, { prompt: "make it dusk", attachments: [REF_A, REF_B] });
+  assert.deepEqual(body, { prompt: "make it dusk", image_urls: ["https://cdn.example/a.png", "https://cdn.example/b.png"] });
+  // The old string form is untouched: one input, one string.
+  const scalar = bindingBody(editBinding(), { prompt: "x", attachments: [REF_A] });
+  assert.deepEqual(scalar, { prompt: "x", image_url: "https://cdn.example/a.png" });
+});
+
+test("five references into a scalar field is refused, not silently truncated", async () => {
+  const binding = editBinding();
+  const fetchImpl = (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+  await assert.rejects(
+    invokeBinding(binding, { attachments: [REF_A, REF_B] }, deps(fetchImpl)),
+    (e: unknown) => isHarnessError(e) && e.code === "config_invalid" && /"array": true/.test(e.message) && /drop 1 of them/.test(e.message),
+  );
+});
+
+test("four images are four billed images; a job is one", async () => {
+  assert.equal(billedQuantity("image", { attachments: [REF_A, REF_B, REF_A, REF_B] }), 4);
+  assert.equal(billedQuantity("image", { attachment: REF_A }), 1);
+  assert.equal(billedQuantity("job", {}), 1);
+  assert.equal(bindingCostMicros("job", 250_000, billedQuantity("job", {})), 250_000);
+
+  const binding = editBinding({ fields: { prompt: "prompt", image_url: { name: "image_urls", array: true } } });
+  const fetchImpl = (async () =>
+    new Response(JSON.stringify({ images: [{ url: "https://cdn.example/out.png" }] }), { status: 200 })) as unknown as typeof fetch;
+  const outcome = await invokeBinding(
+    binding,
+    { prompt: "gallery", attachments: [REF_A, REF_B, REF_A, REF_B] },
+    deps(fetchImpl, { download: false }),
+  );
+  assert.equal(outcome.quantity, 4);
+  assert.equal(outcome.costMicros, 160_000, "4 × 40,000 µ$");
+});
+
+test("a job-priced binding bills per run, and the receipt is read when the vendor sends one", async () => {
+  const binding = editBinding({
+    capability: "video",
+    model: "workflows/acme/story",
+    fields: { prompt: "prompt" },
+    result_paths: ["video.url"],
+    unit: "job",
+    price_micros_per_unit: 250_000,
+  });
+  const body = { video: { url: "https://cdn.example/out.mp4" }, usage: { cost: 0.31 } };
+  const fetchImpl = (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch;
+  const outcome = await invokeBinding(binding, { prompt: "a podcast" }, deps(fetchImpl, { download: false }));
+  assert.equal(outcome.quantity, 1);
+  assert.equal(outcome.costMicros, 250_000);
+  assert.equal(outcome.providerCostUsd, 0.31, "the vendor's own number, beside the estimate");
+});
+
+test("invoke journals every reference, so 'which inputs produced this?' is answerable", async () => {
+  const store = memoryStore();
+  const binding = editBinding({ fields: { prompt: "prompt", image_url: { name: "image_urls", array: true } } });
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ images: [{ url: "https://cdn.example/out.png" }] }), { status: 200 });
+    }
+    return new Response(new Uint8Array([0x89, 0x50]), { status: 200, headers: { "content-type": "image/png" } });
+  }) as unknown as typeof fetch;
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "edit app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store,
+    mediaBindings: [binding],
+    mediaFetch: fetchImpl,
+  });
+  await harness.invoke?.("image", { prompt: "x", attachments: [REF_A, REF_B], runId: "run_multi" });
+  const record = await store.getRun("run_multi");
+  assert.deepEqual((record?.intents[0]?.args as { attachments?: string[] }).attachments, ["att_a", "att_b"]);
   harness.close?.();
 });

@@ -1027,7 +1027,8 @@ export class AppHarness implements Harness {
     }
 
     const runId = request.runId ?? randomUUID();
-    const attachment = request.attachment;
+    const attachments = request.attachments ?? (request.attachment === undefined ? [] : [request.attachment]);
+    const attachment = attachments[0];
     // The model is part of the identity: pointing the same request at a different
     // vendor is a different call, and must not replay the first one's answer.
     const args = {
@@ -1035,7 +1036,10 @@ export class AppHarness implements Harness {
       provider: binding.provider,
       model: binding.model,
       prompt: request.prompt,
+      // Single input keeps the old key, so a journal written before this release still
+      // replays instead of paying again; the list appears only when it matters.
       attachment: attachment?.id,
+      ...(attachments.length > 1 ? { attachments: attachments.map((a) => a.id) } : {}),
       params: request.params,
     };
     const key = idempotencyKey(runId, INVOKE_STEP, MODEL_INVOKE, args);
@@ -1089,6 +1093,7 @@ export class AppHarness implements Harness {
         {
           ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
           ...(attachment === undefined ? {} : { attachment }),
+          ...(attachments.length > 1 ? { attachments } : {}),
           ...(request.params === undefined ? {} : { params: request.params }),
         },
         {
@@ -1136,6 +1141,7 @@ export class AppHarness implements Harness {
       unit: outcome.unit,
       quantity: outcome.quantity,
       costMicros: outcome.costMicros,
+      ...(outcome.providerCostUsd === undefined ? {} : { providerCostUsd: outcome.providerCostUsd }),
       ...(outcome.text === undefined ? {} : { text: outcome.text }),
       ...(artifactId === undefined ? {} : { artifactId }),
       ...(outcome.mime === undefined ? {} : { mime: outcome.mime }),
@@ -1652,6 +1658,7 @@ interface InvokeOutputRecord {
   unit: BillingUnit;
   quantity: number;
   costMicros: number;
+  providerCostUsd?: number;
   text?: string;
   artifactId?: string;
   mime?: string;
@@ -1681,6 +1688,7 @@ function toInvokeResult(output: InvokeOutputRecord, runId: string): Omit<InvokeR
     unit: output.unit,
     quantity: output.quantity,
     costMicros: output.costMicros,
+    ...(output.providerCostUsd === undefined ? {} : { providerCostUsd: output.providerCostUsd }),
     ...(output.text === undefined ? {} : { text: output.text }),
     ...(output.artifactId === undefined ? {} : { artifactId: output.artifactId }),
     ...(output.mime === undefined ? {} : { mime: output.mime }),
