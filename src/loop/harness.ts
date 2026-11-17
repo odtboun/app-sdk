@@ -7,6 +7,8 @@ import { HarnessError, isHarnessError } from "../errors.ts";
 import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.ts";
 import {
   assertBinding,
+  billedQuantity,
+  bindingCostMicros,
   bindingFor,
   capabilityModality,
   invokeBinding,
@@ -50,6 +52,9 @@ import type {
   Uploader,
   Contract,
   PollOptions,
+  Budget,
+  DownloadPolicy,
+  InvokeEstimate,
 } from "../types.ts";
 import { estimateTokens, hashValue, normalizeText, sha256Hex } from "../util/canonical.ts";
 import { costMicroUsd, microToUsd, type Usage } from "../util/money.ts";
@@ -153,6 +158,8 @@ export class AppHarness implements Harness {
   private readonly appId: string;
   private readonly model: { default: string; scout?: string };
   private readonly poll: PollOptions | undefined;
+  private readonly budget: Budget | undefined;
+  private readonly download: DownloadPolicy;
   /** Bytes → url, memoised: one reference sent to four models is one upload. */
   private readonly urlFor: ((attachment: Attachment) => Promise<string | undefined>) | undefined;
   private readonly runtime: ToolRuntime;
@@ -229,6 +236,8 @@ export class AppHarness implements Harness {
     this.prefix = { hash: probe.appPrefix.hash, tokensEst: probe.appPrefix.tokensEst };
     this.runtime = buildToolRuntime(this.context, allTools, probe);
     this.poll = options.poll;
+    this.budget = options.budget;
+    this.download = options.download ?? "always";
     this.urlFor = options.upload === undefined ? undefined : this.makeUrlFor(options.upload);
   }
 
@@ -1003,6 +1012,66 @@ export class AppHarness implements Harness {
    * The binding comes from `mediaBindings` or from the request; everything about
    * the vendor lives there, so nothing in this file knows a model name.
    */
+  /**
+   * The bytes behind an artifact id. With `download: "lazy"` they were never copied,
+   * so this asks the journal where the vendor put them and fetches once, caching.
+   */
+  async blob(id: string): Promise<Uint8Array | undefined> {
+    const stored = await this.blobs?.get(id);
+    if (stored instanceof Uint8Array) return stored;
+
+    const runs = await this.store.listRuns({ limit: 64 });
+    for (const run of runs) {
+      const record = await this.store.getRun(run.runId);
+      for (const result of record?.results ?? []) {
+        const output = result.output;
+        if (!isInvokeOutput(output) || output.artifactId !== id) continue;
+        if (output.url === undefined) return undefined;
+        const response = await (this.mediaFetch ?? globalThis.fetch)(output.url);
+        if (!response.ok) {
+          throw new HarnessError(
+            "media_provider_error",
+            `blob '${id}': the vendor url answered HTTP ${String(response.status)} — it may have expired`,
+            { id, status: response.status, url: output.url },
+          );
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        await this.blobs?.put?.(id, bytes);
+        return bytes;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * What a call will cost, before it exists. The same arithmetic the pre-flight check
+   * uses, so a UI that says "this clip is $0.35" and a refusal that says "$0.35 is over
+   * your $0.05 ceiling" cannot disagree.
+   */
+  estimate(capability: ModelCapability, request: InvokeRequest = {}): InvokeEstimate {
+    const binding = request.binding ?? bindingFor(this.bindings, capability);
+    if (binding === undefined) {
+      throw new HarnessError("media_unsupported", `no binding for '${capability}' — pass \`mediaBindings\` to createHarness`, { capability });
+    }
+    const attachments = request.attachments ?? (request.attachment === undefined ? [] : [request.attachment]);
+    const quantity = billedQuantity(binding.unit, {
+      ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
+      ...(attachments[0] === undefined ? {} : { attachment: attachments[0] }),
+      ...(attachments.length > 1 ? { attachments } : {}),
+      ...(request.params === undefined ? {} : { params: request.params }),
+    });
+    const costMicros = bindingCostMicros(binding.unit, binding.price_micros_per_unit, quantity);
+    return {
+      capability,
+      provider: binding.provider,
+      model: binding.model,
+      unit: binding.unit,
+      quantity,
+      costMicros,
+      costUsd: microToUsd(costMicros),
+    };
+  }
+
   async invoke(capability: ModelCapability, request: InvokeRequest = {}): Promise<InvokeResult> {
     const binding = request.binding ?? bindingFor(this.bindings, capability);
     if (binding === undefined) {
@@ -1050,6 +1119,29 @@ export class AppHarness implements Harness {
     const recorded = prior?.results.find((result) => result.idempotencyKey === key && result.ok);
     if (recorded !== undefined && isInvokeOutput(recorded.output)) {
       return { ...toInvokeResult(recorded.output, runId), replayed: true };
+    }
+
+    // Money before side effects: an estimate from `unit × quantity` is exact for media,
+    // so there is no reason to discover an over-budget call after the vendor charged.
+    const estimate = this.estimate(capability, request);
+    const ceiling = request.budget?.maxCostUsd ?? this.budget?.maxCostUsd;
+    if (ceiling !== undefined) {
+      const ceilingMicros = Math.round(Math.max(0, ceiling) * 1_000_000);
+      if (estimate.costMicros > ceilingMicros) {
+        throw new HarnessError(
+          "budget_exceeded",
+          `budget_exceeded: this '${capability}' call is estimated at $${estimate.costUsd.toFixed(4)} ` +
+            `(${String(estimate.quantity)} × ${String(estimate.unit)} at ${String(binding.price_micros_per_unit)} µ$/unit), ` +
+            `over the $${Math.max(0, ceiling).toFixed(4)} ceiling. Nothing was sent.`,
+          {
+            capability,
+            estimateMicros: estimate.costMicros,
+            ceilingMicros,
+            unit: estimate.unit,
+            quantity: estimate.quantity,
+          },
+        );
+      }
     }
 
     if (prior === null) {
@@ -1101,9 +1193,10 @@ export class AppHarness implements Harness {
           ...(this.mediaBaseUrl === undefined ? {} : { baseUrl: this.mediaBaseUrl }),
           env: this.env ?? process.env,
           ...(this.urlFor === undefined ? {} : { getUrl: this.urlFor }),
-          // A binding call is a download too: "bytes out" is the artifact, and an
-          // id with no bytes behind it is not something a caller can show.
-          download: true,
+          // `always` (the default) is what a caller wants when the bytes are the
+          // product; `lazy` and `never` exist because a 5 s Kling clip is 7.3 MB and
+          // copying it into a blob store the caller never reads is egress for nothing.
+          download: this.download === "always",
           // The deadline matters more here than anywhere: `invoke` is what a media app
           // calls, and it used to inherit a ~50 s ceiling nobody could see or change.
           ...pollDeps(this.poll, request.poll),
@@ -1129,8 +1222,10 @@ export class AppHarness implements Harness {
     }
 
     // Bytes never enter the journal: the artifact id does, and the bytes go where
-    // every other artifact goes.
-    const artifactId = outcome.bytes === undefined ? undefined : artifactIdFor(key);
+    // every other artifact goes. `never` returns no id at all, so nothing pretends the
+    // library kept something it did not.
+    const hasResult = outcome.url !== undefined || outcome.bytes !== undefined;
+    const artifactId = hasResult && this.download !== "never" ? artifactIdFor(key) : undefined;
     if (artifactId !== undefined && outcome.bytes !== undefined) {
       await this.blobs?.put?.(artifactId, outcome.bytes);
     }
@@ -1141,6 +1236,7 @@ export class AppHarness implements Harness {
       unit: outcome.unit,
       quantity: outcome.quantity,
       costMicros: outcome.costMicros,
+      estimateMicros: estimate.costMicros,
       ...(outcome.providerCostUsd === undefined ? {} : { providerCostUsd: outcome.providerCostUsd }),
       ...(outcome.text === undefined ? {} : { text: outcome.text }),
       ...(artifactId === undefined ? {} : { artifactId }),
@@ -1659,6 +1755,7 @@ interface InvokeOutputRecord {
   quantity: number;
   costMicros: number;
   providerCostUsd?: number;
+  estimateMicros?: number;
   text?: string;
   artifactId?: string;
   mime?: string;
@@ -1689,6 +1786,7 @@ function toInvokeResult(output: InvokeOutputRecord, runId: string): Omit<InvokeR
     quantity: output.quantity,
     costMicros: output.costMicros,
     ...(output.providerCostUsd === undefined ? {} : { providerCostUsd: output.providerCostUsd }),
+    ...(output.estimateMicros === undefined ? {} : { estimateMicros: output.estimateMicros }),
     ...(output.text === undefined ? {} : { text: output.text }),
     ...(output.artifactId === undefined ? {} : { artifactId: output.artifactId }),
     ...(output.mime === undefined ? {} : { mime: output.mime }),

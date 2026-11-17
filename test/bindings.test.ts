@@ -760,3 +760,129 @@ test("invoke journals every reference, so 'which inputs produced this?' is answe
   assert.deepEqual((record?.intents[0]?.args as { attachments?: string[] }).attachments, ["att_a", "att_b"]);
   harness.close?.();
 });
+
+// ---------------------------------------------------------------------------
+// §4.1 Budget before submit, §4.2 download policy
+// ---------------------------------------------------------------------------
+
+function videoBinding(): ModelBinding {
+  return {
+    capability: "video",
+    provider: "fal-ai",
+    model: "fal-ai/veo",
+    transport: "sync",
+    auth: { header: "", scheme: "", env: "" },
+    fields: { prompt: "prompt" },
+    result_paths: ["video.url"],
+    unit: "second",
+    price_micros_per_unit: 400_000,
+  } as ModelBinding;
+}
+
+test("a $4 clip under a $0.05 ceiling is refused before the vendor is called", async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "budget app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    mediaBindings: [videoBinding()],
+    mediaFetch: fetchImpl,
+  });
+
+  const estimate = harness.estimate?.("video", { prompt: "a clip", params: { duration_sec: 10 } });
+  assert.equal(estimate?.costMicros, 4_000_000, "10 s × 400,000 µ$/s = $4.00");
+  assert.equal(estimate?.costUsd, 4);
+
+  await assert.rejects(
+    harness.invoke?.("video", { prompt: "a clip", params: { duration_sec: 10 }, budget: { maxCostUsd: 0.05 } }) ?? Promise.resolve(),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      e.code === "budget_exceeded" &&
+      /estimated at \$4\.0000/.test(e.message) &&
+      /over the \$0\.0500 ceiling/.test(e.message),
+  );
+  assert.equal(calls, 0, "nothing was sent, so nothing was charged");
+  harness.close?.();
+});
+
+test("the estimate is on the result too, so a ledger does not need the price table", async () => {
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+    }
+    return new Response(new Uint8Array([0, 0, 0, 1]), { status: 200, headers: { "content-type": "video/mp4" } });
+  }) as unknown as typeof fetch;
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "budget app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    mediaBindings: [videoBinding()],
+    mediaFetch: fetchImpl,
+  });
+  const result = await harness.invoke?.("video", { prompt: "a clip", params: { duration_sec: 5 }, runId: "run_est" });
+  assert.equal(result?.costMicros, 2_000_000);
+  assert.equal(result?.estimateMicros, 2_000_000);
+  harness.close?.();
+});
+
+test("download: lazy keeps the bytes out of the store until blob() asks", async () => {
+  let downloads = 0;
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+    }
+    downloads += 1;
+    void url;
+    return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { "content-type": "video/mp4" } });
+  }) as unknown as typeof fetch;
+  const blobs = memoryBlobStore();
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "lazy app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    blobs,
+    download: "lazy",
+    mediaBindings: [videoBinding()],
+    mediaFetch: fetchImpl,
+  });
+
+  const result = await harness.invoke?.("video", { prompt: "a clip", params: { duration_sec: 5 }, runId: "run_lazy" });
+  assert.equal(downloads, 0, "no 7 MB copy for a caller who has a CDN");
+  assert.ok(result?.artifactId !== undefined, "but the id is there to ask for later");
+  assert.equal(result?.mime, undefined);
+
+  const bytes = await harness.blob?.(String(result?.artifactId));
+  assert.deepEqual(bytes, new Uint8Array([1, 2, 3, 4]));
+  assert.equal(downloads, 1);
+  // Second ask is served from the store: one fetch, however many readers.
+  await harness.blob?.(String(result?.artifactId));
+  assert.equal(downloads, 1);
+  harness.close?.();
+});
+
+test("download: never stores nothing at all, and says so", async () => {
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ video: { url: "https://cdn.example/out.mp4" } }), { status: 200 });
+    }
+    return new Response(new Uint8Array([9]), { status: 200 });
+  }) as unknown as typeof fetch;
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "never app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    download: "never",
+    mediaBindings: [videoBinding()],
+    mediaFetch: fetchImpl,
+  });
+  const result = await harness.invoke?.("video", { prompt: "a clip", params: { duration_sec: 5 }, runId: "run_never" });
+  assert.equal(result?.artifactId, undefined, "no id for bytes nobody kept");
+  assert.equal(result?.url, "https://cdn.example/out.mp4", "the vendor url is still the answer");
+  assert.equal(await harness.blob?.("anything"), undefined);
+  harness.close?.();
+});

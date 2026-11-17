@@ -241,6 +241,18 @@ export interface InvokeRequest {
   runId?: string;
   /** This call's job deadline, overriding the harness's `poll`. */
   poll?: PollOptions;
+  /**
+   * A ceiling for THIS call. Media prices are predictable (`unit × quantity`), so this
+   * is checked before the submit: a 10 s clip at $0.40/s is $4.00, and nothing should
+   * discover that after the vendor has charged for it.
+   */
+  budget?: Budget;
+  /**
+   * Whether to copy the result into the blob store. `always` (default) is what a
+   * caller wants when the bytes are the product; `lazy` keeps the vendor URL and
+   * fetches on `blob(id)`; `never` stores nothing and returns only the URL.
+   */
+  download?: DownloadPolicy;
   binding?: ModelBinding;
 }
 
@@ -261,6 +273,8 @@ export interface InvokeResult {
   costMicros: number;
   /** The vendor's own receipt, when it returned one. Never a substitute for `costMicros`. */
   providerCostUsd?: number;
+  /** What the pre-flight check estimated, whether or not a ceiling was set. */
+  estimateMicros?: number;
   /** Present when the model answers text. */
   text?: string;
   /** Present when it answers bytes: the artifact id the bytes were stored under. */
@@ -856,6 +870,19 @@ export interface PollOptions {
   maxIntervalMs?: number;
 }
 
+export type DownloadPolicy = "always" | "lazy" | "never";
+
+/** What one binding call will cost, computed before it is sent. */
+export interface InvokeEstimate {
+  capability: ModelCapability;
+  provider: string;
+  model: string;
+  unit: BillingUnit;
+  quantity: number;
+  costMicros: number;
+  costUsd: number;
+}
+
 export interface HarnessOptions {
   /** App context directory, or an already-loaded context. */
   context: string | AppContext;
@@ -909,6 +936,10 @@ export interface HarnessOptions {
   env?: Record<string, string | undefined>;
   /** A queue job's deadline and polling. Default: 10 min, backing off 1.5× to 5 s. */
   poll?: PollOptions;
+  /** A default ceiling for `invoke`, when a call does not set its own. */
+  budget?: Budget;
+  /** Default `always`. See `InvokeRequest.download`. */
+  download?: DownloadPolicy;
   /** Defaults from docs/MEDIA.md §7. */
   mediaLimits?: Partial<MediaLimits>;
   /** Injected clock. Only ever used for timings and journal fields, never the prefix. */
@@ -930,6 +961,13 @@ export interface Harness {
    * one always has it.
    */
   invoke?(capability: ModelCapability, request?: InvokeRequest): Promise<InvokeResult>;
+  /** What a call will cost, computed before it is sent. */
+  estimate?(capability: ModelCapability, request?: InvokeRequest): InvokeEstimate;
+  /**
+   * The bytes behind an artifact id, fetched on demand when `download` was `lazy`.
+   * Returns `undefined` when the journal has no url for it either.
+   */
+  blob?(id: string): Promise<Uint8Array | undefined>;
   /** Release the journal handle. Optional because a MemoryStore has none. */
   close?(): void;
   /**
