@@ -1970,7 +1970,11 @@ export class AppHarness implements Harness {
       if (attachment.url !== undefined && attachment.url !== "") return attachment.url;
       const cached = cache.get(attachment.id);
       if (cached !== undefined) return cached;
-      const bytes = await this.blobs?.get(attachment.id);
+      // Bytes from the blob store, or — for an artifact id from an earlier call whose
+      // `download` was `lazy` — fetched once through the journal. This is what makes
+      // image → video → image a chain of attachments rather than of hand-passed urls.
+      const stored = await this.blobs?.get(attachment.id);
+      const bytes = stored instanceof Uint8Array ? stored : await this.blob(attachment.id);
       const url = await upload(attachment, bytes instanceof Uint8Array ? bytes : undefined);
       if (url !== undefined && url !== "") cache.set(attachment.id, url);
       return url;

@@ -141,3 +141,88 @@ test("without an uploader, local bytes fail closed and say what to pass", async 
   );
   harness.close?.();
 });
+
+test("an artifact from an earlier call chains into the next one", async () => {
+  // Image → image: the reference is an id we already stored, not a url the caller has
+  // to hand back. The hook gets the bytes from the blob store (or the journal, for a
+  // lazy artifact) and the vendor gets a url.
+  const bindings = [
+    {
+      capability: "image" as const, provider: "acme", model: "acme/t2i", transport: "sync" as const,
+      auth: { header: "", scheme: "", env: "" }, fields: { prompt: "prompt" },
+      result_paths: ["images.0.url"], unit: "image" as const, price_micros_per_unit: 40_000,
+    },
+    {
+      capability: "image" as const, provider: "acme", model: "acme/i2i", transport: "sync" as const,
+      auth: { header: "", scheme: "", env: "" },
+      fields: { prompt: "prompt", image_url: "image_url" },
+      result_paths: ["images.0.url"], unit: "image" as const, price_micros_per_unit: 40_000,
+    },
+  ];
+  let uploaded: Uint8Array | undefined;
+  const upload: Uploader = async (_attachment, bytes) => {
+    uploaded = bytes;
+    return "https://cdn.example/uploaded.png";
+  };
+  const bodies: Array<Record<string, unknown>> = [];
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({ images: [{ url: "https://cdn.example/out.png" }] }), { status: 200 });
+    }
+    return new Response(PNG, { status: 200, headers: { "content-type": "image/png" } });
+  }) as unknown as typeof fetch;
+
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "chain app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    blobs: memoryBlobStore(),
+    upload,
+    mediaBindings: bindings,
+    mediaFetch: fetchImpl,
+  });
+
+  const first = await harness.invoke?.("image", { prompt: "a kettle", binding: bindings[0], runId: "chain_1" });
+  assert.ok(first?.artifactId !== undefined, "the first call stored bytes under an id");
+  const second = await harness.invoke?.("image", {
+    prompt: "the same kettle at dusk",
+    binding: bindings[1],
+    attachment: { id: String(first?.artifactId), modality: "image", mime: "image/png" },
+    runId: "chain_2",
+  });
+
+  assert.equal(second?.status ?? "ok", "ok");
+  assert.deepEqual(uploaded, PNG, "the hook was handed the first call's bytes");
+  assert.equal(bodies[1]?.["image_url"], "https://cdn.example/uploaded.png");
+  harness.close?.();
+});
+
+test("a hook with nothing to upload says so, instead of telling you to configure one", async () => {
+  const binding = {
+    capability: "image" as const, provider: "acme", model: "acme/i2i", transport: "sync" as const,
+    auth: { header: "", scheme: "", env: "" },
+    fields: { prompt: "prompt", image_url: "image_url" },
+    result_paths: ["images.0.url"], unit: "image" as const, price_micros_per_unit: 40_000,
+  };
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "chain app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    upload: async () => undefined,
+    mediaBindings: [binding],
+    mediaFetch: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+  });
+  await assert.rejects(
+    harness.invoke?.("image", {
+      prompt: "x",
+      attachment: { id: "att_unknown", modality: "image", mime: "image/png" },
+      runId: "chain_3",
+    }) ?? Promise.resolve(),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      e.code === "media_invalid" &&
+      /an upload hook is configured, but the blob store has no bytes/.test(e.message),
+  );
+  harness.close?.();
+});

@@ -1024,10 +1024,16 @@ async function resolveInputs(binding: ModelBinding, ctx: BindingCtx, deps: Bindi
     const url = await resolvedUrl(input, deps);
     if (url === undefined) {
       const field = fieldName(attachmentField(binding, input.modality)) ?? "a url field";
+      // Two different situations, two different fixes: no hook at all, versus a hook that
+      // was handed nothing because this id holds no bytes.
+      const advice =
+        deps.getUrl === undefined
+          ? `give the harness an \`upload\` hook (falStorage() does it), supply \`getUrl\`, or pass \`url\``
+          : "an upload hook is configured, but the blob store has no bytes for that id — pass the artifact id of a stored artifact, or give the attachment a `url`";
       throw new HarnessError(
         "media_invalid",
         `binding ${describe(binding)} needs a reachable URL for '${input.id}': ${input.modality} has none. ` +
-          `${binding.provider} takes \`${field}\`, not inline bytes — serve the ${input.modality} (the runtime mints a signed artifact URL) and pass \`url\`, give the harness an \`upload\` hook, or supply \`getUrl\`.`,
+          `${binding.provider} takes \`${field}\`, not inline bytes — ${advice}.`,
         { id: input.id, modality: input.modality, provider: binding.provider, fetched: 0 },
       );
     }
