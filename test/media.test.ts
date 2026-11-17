@@ -739,3 +739,17 @@ test("a configured frameExtractor sends the frames and keeps the clip in the tai
   assert.match(tail, /"modality":"video"/);
   assert.doesNotMatch(tail, /# Attachment: frame-0\.png/, "frames are bytes, not extra tail blocks");
 });
+
+test("the mock can be slow, and can fail exactly once, without a vendor", async () => {
+  // A timeout or a retry path is untestable against a provider that answers instantly.
+  const media = mockMediaProvider({ latencyMs: 20, failOn: 2, failWith: "mock: provider hiccup" });
+  const started = Date.now();
+  const first = await media.generateImage({ prompt: "one" });
+  assert.ok(Date.now() - started >= 15, "the latency is real, not a comment");
+  assert.ok((media.read(first.id)?.length ?? 0) > 0);
+
+  await assert.rejects(media.generateImage({ prompt: "two" }), /provider hiccup/);
+  const third = await media.generateImage({ prompt: "three" });
+  assert.ok((media.read(third.id)?.length ?? 0) > 0, "only the second call failed");
+  assert.equal(media.calls, 3, "the failed call still counts as a call");
+});

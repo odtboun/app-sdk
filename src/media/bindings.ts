@@ -1,4 +1,5 @@
 import { HarnessError } from "../errors.ts";
+import { mp4DurationMs } from "./attachments.ts";
 import type { Attachment, Modality } from "../types.ts";
 
 /**
@@ -883,6 +884,27 @@ async function downloadBytes(outcomeUrl: string, binding: ModelBinding, deps: Bi
   };
 }
 
+/**
+ * A truncated clip is a vendor bug that surfaces in AVPlayer hours later, so it is worth
+ * one box read here: a 5 s request answered with 2 s is not rounding, it is a clip the
+ * product cannot show. Only fires on mp4 (a GIF has no duration box) and only below half
+ * the request, because vendors legitimately round a frame or two.
+ */
+function assertRequestedDuration(ctx: BindingCtx, bytes: Uint8Array, binding: ModelBinding): void {
+  if (binding.capability !== "video") return;
+  const requested = explicitSeconds(ctx);
+  if (requested === undefined || requested < 2) return;
+  const deliveredMs = mp4DurationMs(bytes);
+  if (deliveredMs === undefined) return;
+  if (deliveredMs >= requested * 1_000 * 0.5) return;
+  throw new HarnessError(
+    "media_provider_error",
+    `${binding.provider}: '${binding.model}' was asked for ${String(requested)} s and returned ${(deliveredMs / 1_000).toFixed(1)} s. ` +
+      "The clip is shorter than half the request, which is not rounding — check the request's duration field or the model's limits.",
+    { provider: binding.provider, model: binding.model, requestedSec: requested, deliveredMs, hop: "duration" },
+  );
+}
+
 /** Inputs with a reachable url, or a typed error naming what to supply. */
 async function resolveInputs(binding: ModelBinding, ctx: BindingCtx, deps: BindingDeps): Promise<BindingCtx> {
   assertInput(binding, ctx);
@@ -981,6 +1003,7 @@ export async function outcomeFromResponse(
   }
   if (deps.download !== true) return { ...base, url: hit.value };
   const { bytes, mime } = await downloadBytes(hit.value, binding, deps);
+  assertRequestedDuration(ctx, bytes, binding);
   return { ...base, url: hit.value, bytes, mime };
 }
 

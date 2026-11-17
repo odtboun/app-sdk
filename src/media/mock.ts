@@ -1,3 +1,4 @@
+import { HarnessError } from "../errors.ts";
 import type { Attachment, MediaCapabilities, MediaProvider, MediaResult, VideoMode } from "../types.ts";
 import { sha256Hex } from "../util/canonical.ts";
 import { mimeFromMagic } from "./attachments.ts";
@@ -20,6 +21,15 @@ import { encodeWav, wavDurationMs } from "./wav.ts";
 
 export interface MockMediaOptions {
   name?: string;
+  /**
+   * Latency per call, in ms. A test that asserts a timeout or an abort needs a provider
+   * that takes time, and a real vendor is the wrong way to get one.
+   */
+  latencyMs?: number;
+  /** Fail call number `failOn` (1-based) with this message — a retry path needs one. */
+  failOn?: number;
+  /** Deterministic replacement for `Math.random()` in a test that wants a failure. */
+  failWith?: string;
   pricing?: MediaPricing;
   /** Default 64×64. Small on purpose: base64 in a test should not be megabytes. */
   imageWidth?: number;
@@ -61,6 +71,17 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
   const sampleRate = options.sampleRate ?? 8_000;
   const charsPerSecond = options.charsPerSecond ?? 15;
   const blobs = new Map<string, Uint8Array>();
+  // Injectable latency and a one-shot failure: a timeout, an abort or a retry path is
+  // untestable against a provider that answers instantly, and the real vendor is the
+  // wrong way to get a slow one.
+  const gate = async (calls: number): Promise<void> => {
+    if (options.latencyMs !== undefined && options.latencyMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, options.latencyMs));
+    }
+    if (options.failOn !== undefined && calls === options.failOn) {
+      throw new HarnessError("media_provider_error", options.failWith ?? `mock: call ${String(calls)} failed on purpose`);
+    }
+  };
   let calls = 0;
 
   function remember(result: MediaResult, bytes: Uint8Array): MediaResult {
@@ -80,6 +101,7 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
 
     async generateImage(req) {
       calls += 1;
+      await gate(calls);
       const width = req.width ?? options.imageWidth ?? 64;
       const height = req.height ?? options.imageHeight ?? 64;
       const seed = seedOf(
@@ -114,6 +136,7 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
 
     async generateVideo(req) {
       calls += 1;
+      await gate(calls);
       const width = options.imageWidth ?? 64;
       const height = options.imageHeight ?? 64;
       const seconds = Math.max(0.2, Math.min(10, req.durationSec ?? 1));
@@ -184,6 +207,7 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
 
     async transcribe(req) {
       calls += 1;
+      await gate(calls);
       const durationMs = req.attachment.duration_ms ?? 1_000;
       return {
         text: `mock transcript of ${req.attachment.name ?? req.attachment.id} (${String(durationMs)} ms)`,
@@ -193,6 +217,7 @@ export function mockMediaProvider(options: MockMediaOptions = {}): MockMediaProv
 
     async speak(req) {
       calls += 1;
+      await gate(calls);
       const seconds = Math.max(0.2, req.text.length / charsPerSecond);
       const samples = new Float32Array(Math.max(1, Math.round(seconds * sampleRate)));
       const seed = seedOf(["speech", name, req.text, req.voice ?? ""].join("\u0000"));

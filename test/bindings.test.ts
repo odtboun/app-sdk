@@ -886,3 +886,52 @@ test("download: never stores nothing at all, and says so", async () => {
   assert.equal(await harness.blob?.("anything"), undefined);
   harness.close?.();
 });
+
+/** The smallest mp4 this package's reader understands: moov → mvhd v0. */
+function mp4Of(durationMs: number): Uint8Array {
+  const mvhd = new Uint8Array(28);
+  const view = new DataView(mvhd.buffer);
+  view.setUint32(0, 28);                          // box size
+  mvhd.set([0x6d, 0x76, 0x68, 0x64], 4);          // 'mvhd'
+  view.setUint32(20, 1_000);                      // timescale
+  view.setUint32(24, durationMs);                 // duration in units
+  const moov = new Uint8Array(36);
+  const moovView = new DataView(moov.buffer);
+  moovView.setUint32(0, 36);
+  moov.set([0x6d, 0x6f, 0x6f, 0x76], 4);          // 'moov'
+  moov.set(mvhd, 8);
+  return moov;
+}
+
+test("a clip half the requested length fails here, not in AVPlayer", async () => {
+  // The vendor bug this catches: 5 s requested, 2 s returned, a player that shows
+  // nothing and a log that says the call succeeded.
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ video: { url: "https://cdn.example/short.mp4" } }), { status: 200 });
+    }
+    void url;
+    return new Response(mp4Of(2_000), { status: 200, headers: { "content-type": "video/mp4" } });
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(
+    invokeBinding(videoBinding(), { prompt: "a clip", params: { duration_sec: 5 } }, deps(fetchImpl, { download: true })),
+    (e: unknown) =>
+      isHarnessError(e) &&
+      e.code === "media_provider_error" &&
+      /asked for 5 s and returned 2\.0 s/.test(e.message) &&
+      e.detail["hop"] === "duration",
+  );
+
+  // The honest neighbour: a 5 s request answered with 4.6 s is a vendor rounding a
+  // frame, not a broken clip.
+  const ok = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ video: { url: "https://cdn.example/ok.mp4" } }), { status: 200 });
+    }
+    return new Response(mp4Of(4_600), { status: 200, headers: { "content-type": "video/mp4" } });
+  }) as unknown as typeof fetch;
+  const outcome = await invokeBinding(videoBinding(), { prompt: "a clip", params: { duration_sec: 5 } }, deps(ok, { download: true }));
+  assert.equal(outcome.quantity, 5);
+});
