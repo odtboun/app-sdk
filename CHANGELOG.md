@@ -43,6 +43,9 @@ Fixed, in the order they cost the integrator time:
   (UND_ERR_CONNECT_TIMEOUT)`).
 - The mock's video binding is queue-shaped, so submit → pending → resume runs offline and the
   poll path is under CI.
+- A returned video shorter than half the requested duration fails at the call
+  (`hop: "duration"`) instead of in the player.
+- `mockMediaProvider({ latencyMs, failOn })`: timeouts and retries are testable offline.
 
 Docs: the README now says plainly that the speed and cache wins scale with model calls per
 action and tokens per call, and that a media app gets parity on speed and value elsewhere; a
