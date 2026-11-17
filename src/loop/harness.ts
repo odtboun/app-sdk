@@ -8,6 +8,7 @@ import { DEFAULT_MEDIA_LIMITS, validateAttachments } from "../media/attachments.
 import {
   BILLING_UNITS,
   assertBinding,
+  fetchWithRetry,
   billedQuantity,
   bindingCostMicros,
   bindingFor,
@@ -1058,7 +1059,10 @@ export class AppHarness implements Harness {
         const output = result.output;
         if (!isInvokeOutput(output) || output.artifactId !== id) continue;
         if (output.url === undefined) return undefined;
-        const response = await (this.mediaFetch ?? globalThis.fetch)(output.url);
+        // Through the guarded fetch: a blob download is a vendor hop like any other, and a
+        // bare `fetch` here surfaced a connect timeout as `fetch failed` with no cause.
+        const target = { provider: "blob", model: hostOf(output.url) };
+        const response = await fetchWithRetry("download", target, this.mediaDeps({}), output.url);
         if (!response.ok) {
           throw new HarnessError(
             "media_provider_error",
@@ -1239,7 +1243,14 @@ export class AppHarness implements Harness {
         job = await submitInvoke(await prepareInvoke(binding, ctx, deps), deps);
       } catch (e) {
         await this.failInvoke(runId, key, callId, startedAt, e);
-        throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+        throw isHarnessError(e)
+        ? e
+        : new HarnessError(
+            "media_provider_error",
+            `${binding.provider}/${binding.model}: ${(e as Error).message} — see the cause; an unclassified error in this path used to lose it`,
+            { provider: binding.provider, model: binding.model },
+            { cause: e },
+          );
       }
 
       const pending: PendingInvokeOutput = {
@@ -1298,7 +1309,14 @@ export class AppHarness implements Harness {
       outcome = await outcomeFromResponse(prepared, response, deps);
     } catch (e) {
       await this.failInvoke(runId, key, callId, startedAt, e);
-      throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+      throw isHarnessError(e)
+        ? e
+        : new HarnessError(
+            "media_provider_error",
+            `${binding.provider}/${binding.model}: ${(e as Error).message} — see the cause; an unclassified error in this path used to lose it`,
+            { provider: binding.provider, model: binding.model },
+            { cause: e },
+          );
     }
 
     return await this.recordOutcome({
@@ -1629,7 +1647,14 @@ export class AppHarness implements Harness {
       outcome = await outcomeFromResponse(prepared, response, deps);
     } catch (e) {
       await this.failInvoke(runId, key, callId, startedAt, e);
-      throw isHarnessError(e) ? e : new HarnessError("media_provider_error", (e as Error).message);
+      throw isHarnessError(e)
+        ? e
+        : new HarnessError(
+            "media_provider_error",
+            `${binding.provider}/${binding.model}: ${(e as Error).message} — see the cause; an unclassified error in this path used to lose it`,
+            { provider: binding.provider, model: binding.model },
+            { cause: e },
+          );
     }
     return await this.recordOutcome({
       runId,
@@ -2394,6 +2419,14 @@ function checkContract(
   }
   const issues = validateAgainstSchema(contract.schema, value);
   return issues.length === 0 ? { ok: true, value } : { ok: false, issues };
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "artifact";
+  }
 }
 
 /** `PollOptions` (public) → `BindingDeps` fields (internal). Call overrides harness. */

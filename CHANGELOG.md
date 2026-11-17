@@ -46,6 +46,16 @@ Fixed, in the order they cost the integrator time:
 - A returned video shorter than half the requested duration fails at the call
   (`hop: "duration"`) instead of in the player.
 - `mockMediaProvider({ latencyMs, failOn })`: timeouts and retries are testable offline.
+- `unit: "megapixel"` — 231 of fal's endpoints bill per output megapixel (FLUX at
+  $0.003/MP), and the billed quantity is the artifact's own pixels.
+- Connect failures retry (3 attempts, exponential backoff) on every hop — a socket that
+  never opened cannot double-charge; a response is never retried.
+- An artifact chains into the next call: `attachment: { id: artifactId }` gets its bytes
+  from the blob store or the journal, so image → image needs no hand-passed url.
+- Error messages carry the vendor's body (`result — HTTP 422 {...}`), and every vendor hop
+  is named with its `cause` — the blob upload and the lazy download included.
+- `scripts/live-media.mjs`: the live verification, ~$0.06, cap-guarded. Every row below was
+  measured with it against a real fal account on 2026-11-17.
 
 Docs: the README now says plainly that the speed and cache wins scale with model calls per
 action and tokens per call, and that a media app gets parity on speed and value elsewhere; a

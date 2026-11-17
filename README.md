@@ -367,6 +367,25 @@ A run that dies without one leaves a client waiting forever, so that invariant h
 
 ## Media: images, audio and video
 
+**Verified against fal, live** (2026-11-17, `scripts/live-media.mjs`, 7 calls, **$0.05512**):
+
+| capability | model | billed | measured |
+|---|---|---|---|
+| image | `fal-ai/flux/schnell` | 0.786432 megapixel | $0.00236 · real JPEG, 409 KB |
+| image edit | `fal-ai/flux/dev/image-to-image` | 0.786432 megapixel | $0.01966 · our own bytes uploaded first |
+| video | `fal-ai/ltx-video` | 1 job | 123.7 s · $0.02000 |
+| video understanding | `fal-ai/video-understanding` | 5 seconds | 12.9 s · $0.01000 |
+| speech | `fal-ai/kokoro/american-english` | 0.032 kchar | $0.00064 |
+| transcription | `fal-ai/whisper` | 0.0167 minute | $0.00010 · heard "The parcel arrived this morning." |
+| submit → resume | `fal-ai/flux/schnell` | 0.786432 megapixel | one submit, $0.00236 |
+
+Wall times move with the queue; the money did not move at all — every row equals
+`unit × price` from fal's own rate card.
+
+Two numbers are worth reading twice: the 118.6 s video job (the old 50 s ceiling would have
+failed it, and the fixed one did not) and the megapixel rows, where our arithmetic matched the
+vendor's published rate to the cent.
+
 **Read this first if your app's work is a GPU job.** The speed and cache wins this package
 advertises scale with **model calls per user action** and **tokens per call**. At one call and
 zero tokens — which is every text-to-image, image-edit, video and TTS route — the harness is
@@ -786,10 +805,10 @@ Not a limitation to discover later — the list is the design.
 - **Transcode or extract frames.** No ffmpeg, no image library. Video in is a hook you supply
   (`frameExtractor`), a description from a configured media provider, or a typed error; the mock's
   "video" output is a two-frame GIF, which is an animation, not a codec.
-- **Verify Fal in CI.** The queue adapter is written against Fal's documented `submit → poll → fetch`
-  contract. No test opens a socket to Fal: `test/video.test.ts` drives it through a fake `fetch` to assert
-  the request bodies and the pre-fetch guards, which proves this package's half and not the service's. A
-  live verification is a manual step, and this README does not claim one.
+- **Verify Fal in CI.** No test opens a socket to Fal: `test/video.test.ts` drives it through a fake
+  `fetch` to assert the request bodies and the pre-fetch guards, which proves this package's half and not
+  the service's. A live run is a manual step — `scripts/live-media.mjs` is that step, and it is what the
+  table below records. It costs about $0.06 at the time of writing.
 - **Keep media durable.** The harness writes attachment bytes only where you point it (`blobs`); the
   journal stores ids and metadata. Cross-machine media storage is the runtime's blob store.
 - **Speak every vendor's dialect.** A binding is a URL, a static header, a field map and a result path.

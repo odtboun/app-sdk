@@ -226,3 +226,42 @@ test("a hook with nothing to upload says so, instead of telling you to configure
   );
   harness.close?.();
 });
+
+test("a lazy artifact's download goes through the same retry and naming as any other hop", async () => {
+  // Found live: `blob()` fetched with a bare `fetch`, so a connect timeout there surfaced as
+  // `media_provider_error: fetch failed` with an empty detail — no hop, no cause, no retry.
+  const binding = {
+    capability: "image" as const, provider: "acme", model: "acme/t2i", transport: "sync" as const,
+    auth: { header: "", scheme: "", env: "" }, fields: { prompt: "prompt" },
+    result_paths: ["images.0.url"], unit: "image" as const, price_micros_per_unit: 40_000,
+  };
+  let downloads = 0;
+  const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") {
+      return new Response(JSON.stringify({ images: [{ url: "https://cdn.example/a.png" }] }), { status: 200 });
+    }
+    downloads += 1;
+    if (downloads <= 2) {
+      const e = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+      e.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+      throw e;
+    }
+    return new Response(PNG, { status: 200, headers: { "content-type": "image/png" } });
+  }) as unknown as typeof fetch;
+
+  const harness = await createHarness({
+    context: defineAppContext({ systemPrompt: "lazy app" }),
+    provider: scriptedProvider([{ text: "unused" }]),
+    store: memoryStore(),
+    download: "lazy",
+    mediaBindings: [binding],
+    mediaFetch: fetchImpl,
+  });
+
+  const lazy = await harness.invoke?.("image", { prompt: "x", runId: "lazy_1" });
+  assert.equal(downloads, 0, "lazy copied nothing at invoke time");
+  const bytes = await harness.blob?.(String(lazy?.artifactId));
+  assert.deepEqual(bytes, PNG, "two connect failures, then the bytes");
+  assert.equal(downloads, 3);
+  harness.close?.();
+});

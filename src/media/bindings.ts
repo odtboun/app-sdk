@@ -767,9 +767,29 @@ export function isConnectFailure(e: unknown): boolean {
  * keep-alive client and a retry — so they get three attempts with exponential backoff
  * before the error is raised. A response of any status is never retried here.
  */
+export interface FetchTarget {
+  provider: string;
+  model: string;
+}
+
+/**
+ * The guarded fetch, exported for callers that are not a binding — a blob download, or a
+ * lazy artifact fetched through the journal. Every vendor hop goes through one function so
+ * a retry, a hop name and a cause cannot be forgotten in one of them (they were, once).
+ */
+export async function fetchWithRetry(
+  hop: string,
+  target: FetchTarget,
+  deps: BindingDeps,
+  input: string,
+  init?: RequestInit,
+): Promise<Response> {
+  return await tryFetch(hop, target, deps, input, init);
+}
+
 async function tryFetch(
   hop: string,
-  binding: ModelBinding,
+  binding: FetchTarget,
   deps: BindingDeps,
   input: string,
   init?: RequestInit,
@@ -942,33 +962,40 @@ export async function awaitJob(
     polls += 1;
     const poll = await tryFetch("poll", binding, deps, job.statusUrl, { headers });
     if (!poll.ok) {
-      throw new HarnessError("media_provider_error", `${binding.provider}: poll — HTTP ${String(poll.status)}`, {
-        provider: binding.provider,
-        model: binding.model,
-        status: poll.status,
-        hop: "poll",
-      });
+      const detail = await safeText(poll);
+      throw new HarnessError(
+        "media_provider_error",
+        `${binding.provider}: poll — HTTP ${String(poll.status)}${detail === "" ? "" : ` ${detail}`}`,
+        { provider: binding.provider, model: binding.model, status: poll.status, hop: "poll" },
+      );
     }
     const status = String((await readObject(poll, binding, "status"))["status"] ?? "").toUpperCase();
     if (status === "COMPLETED" || status === "SUCCEEDED" || status === "OK") {
       const result = await tryFetch("result", binding, deps, job.responseUrl, { headers });
       if (!result.ok) {
-        throw new HarnessError("media_provider_error", `${binding.provider}: result — HTTP ${String(result.status)}`, {
-          provider: binding.provider,
-          model: binding.model,
-          status: result.status,
-          hop: "result",
-        });
+        // The vendor's body is the diagnosis: `HTTP 422` alone sent one integrator
+        // looking at their own code for an hour.
+        const detail = await safeText(result);
+        throw new HarnessError(
+          "media_provider_error",
+          `${binding.provider}: result — HTTP ${String(result.status)}${detail === "" ? "" : ` ${detail}`}`,
+          { provider: binding.provider, model: binding.model, status: result.status, hop: "result" },
+        );
       }
       return await readObject(result, binding, "result");
     }
     if (status === "FAILED" || status === "CANCELLED" || status === "ERROR") {
-      throw new HarnessError("media_provider_error", `${binding.provider}: job ${status.toLowerCase()}`, {
-        provider: binding.provider,
-        model: binding.model,
-        status,
-        hop: "job",
-      });
+      const detail = await safeText(await tryFetch("result", binding, deps, job.responseUrl, { headers }));
+      throw new HarnessError(
+        "media_provider_error",
+        `${binding.provider}: job ${status.toLowerCase()}${detail === "" ? "" : ` — ${detail}`}`,
+        {
+          provider: binding.provider,
+          model: binding.model,
+          status,
+          hop: "job",
+        },
+      );
     }
     await sleep(interval);
     interval = Math.min(maxIntervalMs, Math.round(interval * backoff));

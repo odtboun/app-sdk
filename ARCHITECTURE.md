@@ -249,5 +249,5 @@ against `maxCostUsd`: a run that generates one image under a $0.003 ceiling stop
 **What is deliberately *not* here.** No transcoding, no frame extraction, no image resizing, no CDN, no
 duplex audio, no video with an audio track. `docs/MEDIA.md` §11 lists them as "not in v1" and this
 package does not quietly grow them: the mock's video output is a two-frame GIF (a real animation, not a
-codec), and the Fal adapter is written against Fal's documented queue contract but never exercised in
-CI.
+codec). The Fal adapter is now exercised against the live service by hand (`scripts/live-media.mjs`,
+§README media) but not in CI: a job queue that costs money does not belong in a pull request.

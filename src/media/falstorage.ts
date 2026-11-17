@@ -1,4 +1,5 @@
 import { HarnessError } from "../errors.ts";
+import { isConnectFailure } from "./bindings.ts";
 import type { Attachment } from "../types.ts";
 
 /**
@@ -44,6 +45,32 @@ export interface UploadedFile {
 
 const DEFAULT_BASE = "https://rest.alpha.fal.ai";
 
+/** fal storage is a vendor hop too: retry a connect failure, name the step, keep the cause. */
+async function guarded(
+  step: string,
+  fetchImpl: typeof fetch,
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  let last: unknown;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await fetchImpl(url, init);
+    } catch (e) {
+      last = e;
+      if (!isConnectFailure(e) || attempt === 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** (attempt - 1)));
+    }
+  }
+  const cause = (last as { cause?: { code?: string } } | undefined)?.cause?.code;
+  throw new HarnessError(
+    "media_provider_error",
+    `fal storage: ${step} — fetch failed${cause === undefined ? "" : ` (${cause})`}. The connection never opened, so nothing was uploaded.`,
+    { hop: `upload-${step}`, ...(cause === undefined ? {} : { cause }) },
+    { cause: last },
+  );
+}
+
 function contentTypeFor(attachment: Attachment): string {
   if (attachment.mime !== undefined && attachment.mime !== "") return attachment.mime;
   switch (attachment.modality) {
@@ -84,7 +111,7 @@ export function falStorage(options: FalStorageOptions = {}): Uploader & { upload
     const contentType = contentTypeFor(attachment);
     const name = nameOf(attachment);
 
-    const initiated = await fetchImpl(`${base}/storage/upload/initiate`, {
+    const initiated = await guarded("initiate", fetchImpl, `${base}/storage/upload/initiate`, {
       method: "POST",
       headers: { authorization: `Key ${apiKey.trim()}`, "content-type": "application/json" },
       body: JSON.stringify({ content_type: contentType, file_name: name }),
@@ -110,7 +137,7 @@ export function falStorage(options: FalStorageOptions = {}): Uploader & { upload
     // The PUT is signed, so it carries no Authorization header. Sending one is not
     // fatal at fal, but it is the kind of thing that breaks on another S3-compatible
     // target, and it is wrong on the face of it.
-    const put = await fetchImpl(uploadUrl, {
+    const put = await guarded("put", fetchImpl, uploadUrl, {
       method: "PUT",
       headers: { "content-type": contentType },
       body: bytes,
