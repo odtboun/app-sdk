@@ -1055,7 +1055,7 @@ async function resolveInputs(binding: ModelBinding, ctx: BindingCtx, deps: Bindi
       // was handed nothing because this id holds no bytes.
       const advice =
         deps.getUrl === undefined
-          ? `give the harness an \`upload\` hook (falStorage() does it), supply \`getUrl\`, or pass \`url\``
+          ? `give the SDK an \`upload\` hook (falStorage() does it), supply \`getUrl\`, or pass \`url\``
           : "an upload hook is configured, but the blob store has no bytes for that id — pass the artifact id of a stored artifact, or give the attachment a `url`";
       throw new HarnessError(
         "media_invalid",

@@ -820,7 +820,7 @@ async function cmdCall(args: Args): Promise<number> {
   const invoke = harness.invoke;
   if (invoke === undefined) {
     harness.close?.();
-    throw new HarnessError("media_unsupported", "this harness cannot invoke a binding");
+    throw new HarnessError("media_unsupported", "this SDK cannot invoke a binding");
   }
 
   const maxCost = flag(args, "max-cost");
@@ -893,7 +893,7 @@ async function cmdPending(args: Args): Promise<number> {
   const pending = harness.pending;
   if (pending === undefined) {
     harness.close?.();
-    throw new HarnessError("media_unsupported", "this harness cannot read its journal");
+    throw new HarnessError("media_unsupported", "this SDK cannot read its journal");
   }
   const rows = await pending.call(harness, { limit: Number(flag(args, "limit") ?? 50) });
   harness.close?.();

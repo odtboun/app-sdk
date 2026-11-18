@@ -77,7 +77,7 @@ export function assertSupportedSchema(schema: unknown, path = "$"): void {
     if (!SUPPORTED.has(key)) {
       throw new HarnessError(
         "schema_unsupported",
-        `${path}: keyword '${key}' is not supported by this harness. Supported: ${[...SUPPORTED].sort().join(", ")}.`,
+        `${path}: keyword '${key}' is not supported by this SDK. Supported: ${[...SUPPORTED].sort().join(", ")}.`,
         { path, keyword: key },
       );
     }

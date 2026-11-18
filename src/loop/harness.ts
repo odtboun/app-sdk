@@ -240,7 +240,7 @@ export class AppHarness implements Harness {
     if (chosen === "") {
       throw new HarnessError(
         "config_invalid",
-        "no model selected: set `model.default` in app.md frontmatter, pass `model` to the harness, or use a provider that declares a default",
+        "no model selected: set `model.default` in app.md frontmatter, pass `model` to `createHarness`, or use a provider that declares a default",
       );
     }
     this.model = { default: chosen, ...(model.scout === undefined ? {} : { scout: model.scout }) };
@@ -1116,7 +1116,7 @@ export class AppHarness implements Harness {
         `no binding for '${capability}': ${
           known.length === 0
             ? "pass `mediaBindings: [...]` to createHarness (docs/MODEL_BINDINGS.md §2)"
-            : `this harness has ${known.join(", ")}`
+            : `this SDK has ${known.join(", ")}`
         }`,
         { capability },
       );
