@@ -1,7 +1,7 @@
 # Model bindings: one executor, any model, any modality
 
 Normative. Both sides implement this: `leftspin-sdk` (TypeScript) and the App Harness
-(`mobile-agent-backend`, `crates/agentos/src/providers/binding.rs`). Shapes here are the contract;
+(`app-harness`, `crates/agentos/src/providers/binding.rs`). Shapes here are the contract;
 `docs/MEDIA.md` still owns the attachment, tail and cost rules and this document does not repeat them.
 
 ---

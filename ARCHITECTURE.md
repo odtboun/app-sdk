@@ -76,7 +76,7 @@ windows.
 idempotencyKey = sha256(runId, step, tool, canonicalJson(args))
 ```
 
-`docs/APP_HARNESS_PLAN.md` §6 proposed `sha256(runId, step, callId)`. That is wrong for the case the
+`docs/SDK_PLAN.md` §6 proposed `sha256(runId, step, callId)`. That is wrong for the case the
 key exists for: after a crash the model is re-asked, and a real provider invents a **new** `callId`.
 The key would change, the deduplication would miss, and the side effect the key was protecting would
 fire a second time — silently, because nothing errors.
@@ -175,7 +175,7 @@ The pattern behind all four: this package owns the loop and the journal, and ref
 a *second* copy of anything the platform already owns — tool registries, trace stores,
 tenant routers. A second copy is where the two silently disagree.
 
-## 10. Deviations from `docs/APP_HARNESS_PLAN.md`
+## 10. Deviations from `docs/SDK_PLAN.md`
 
 The plan is the spec this was built against. Where the implementation differs, here is why and what
 changed:

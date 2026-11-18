@@ -115,7 +115,7 @@ change that breaks anything breaks that.
 
 The packager exists twice — `src/context/packager.ts` here and `crates/agentos/src/prompt.rs`
 there — and both must produce the same bytes for the same context. That is pinned by the
-conformance fixtures in `docs/HARNESS_RUNTIME_CONTRACT.md` §6, and it is why "packing" is a
+conformance fixtures in `docs/SDK_HARNESS_CONTRACT.md` §6, and it is why "packing" is a
 release note you have to read:
 
 - **an SDK release that changes packing** is a breaking change for the hashes. Upgrade the

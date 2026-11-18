@@ -1,7 +1,7 @@
 # Media: image, audio and video — one contract, both sides
 
 Normative. Both sides implement this document: `leftspin-sdk` (TypeScript) and the App Harness
-(`mobile-agent-backend`, see `docs/HARNESS_RUNTIME_CONTRACT.md` §2.6). Field names and JSON shapes here are
+(`app-harness`, see `docs/SDK_HARNESS_CONTRACT.md` §2.6). Field names and JSON shapes here are
 the contract; anything marked **not in v1** is deliberately absent, not forgotten.
 
 ---

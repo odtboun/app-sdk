@@ -24,7 +24,7 @@ someone's backend. That single fact decides most of the rules below, and the oth
 6. **Every behaviour ships with the test that would have caught its absence**, and for anything real
    that test is behavioural — effect counts, hashes, event counts — not a response code.
 7. **Do not weaken the honesty sections.** `README.md → "What this cannot do"` and `ARCHITECTURE.md §10`
-   (deviations from `docs/APP_HARNESS_PLAN.md`) are part of the product, not decoration.
+   (deviations from `docs/SDK_PLAN.md`) are part of the product, not decoration.
 
 ## Run it
 
