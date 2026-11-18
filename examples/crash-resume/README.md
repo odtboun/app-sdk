@@ -38,7 +38,7 @@ The order of writes inside a step is the whole trick:
 
 A crash can land between any two. Between 2 and 3 the effect never happened, so the
 tool runs again. Between 3 and 4 — this demo — the effect happened and the journal does
-not know the answer. On resume the harness finds the intent with no result and asks the
+not know the answer. On resume the SDK finds the intent with no result and asks the
 tool's `reconcile(key)` before doing anything else:
 
 - it returns a result → that result is journaled and replayed; the tool is not run;

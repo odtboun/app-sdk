@@ -1,6 +1,6 @@
 # The example backend
 
-The smallest service a mobile app can talk to, with App Harness inside.
+The smallest service a mobile app can talk to, with the App SDK inside.
 
 ```bash
 node server.mjs                 # :8080, mock provider, no key, no config
@@ -17,7 +17,7 @@ What it demonstrates, and what a wrapper written by hand usually gets wrong:
 |---|---|
 | SSE framing + `x-accel-buffering: no` | so a proxy does not turn a stream into a slow request |
 | `req.on("close") → abort` | money and the tool stop when the app goes away |
-| user id from a verified session | the isolation/memory boundary; the harness has no auth of its own |
+| user id from a verified session | the isolation/memory boundary; the SDK has no auth of its own |
 | journal at `DATA_DIR/journal.db` | kill the process, send the next request, the run resumes |
 | blobs on S3 when `S3_BUCKET` is set | generated media survives a redeploy |
 

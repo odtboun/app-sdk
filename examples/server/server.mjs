@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * The smallest backend an app can actually talk to, with App Harness inside.
+ * The smallest backend an app can actually talk to, with the App SDK inside.
  *
- *   npm i app-harness
+ *   npm i leftspin-sdk
  *   node server.mjs          # then POST /chat, open the SSE stream
  *
  * What this file is: the glue you would otherwise write yourself — HTTP in, SSE out,
@@ -12,9 +12,9 @@
  * Routes: POST /chat (streamed text), POST /extract (the same run with a `contract`,
  * so the answer is a validated object), GET /health.
  *
- * What it is not: production auth (that is your app's existing auth — the harness
+ * What it is not: production auth (that is your app's existing auth — the SDK
  * only needs a stable user id), rate limiting, or TLS. Put it behind your platform's
- * ingress, or point the app at the runtime and delete this file entirely.
+ * ingress, or point the app at the App Harness and delete this file entirely.
  *
  * Env:
  *   PORT              default 8080
@@ -36,7 +36,7 @@ import {
   openAICompatibleProvider,
   s3BlobStore,
   sqliteStore,
-} from "app-harness";
+} from "leftspin-sdk";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.DATA_DIR ?? join(here, "data");
@@ -183,7 +183,7 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(Number(process.env.PORT ?? 8080), () => {
-  console.log(`app-harness example backend on :${String(process.env.PORT ?? 8080)}`);
+  console.log(`leftspin example backend on :${String(process.env.PORT ?? 8080)}`);
   if (process.env.S3_BUCKET === undefined) {
     console.log("media: local disk (set S3_BUCKET for anything that redeploys)");
   }

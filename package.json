@@ -1,19 +1,20 @@
 {
-  "name": "app-harness",
-  "version": "0.3.0",
-  "description": "A byte-stable-prefix tool loop for mobile AI features. Import it into your own backend.",
+  "name": "leftspin-sdk",
+  "version": "0.4.0",
+  "description": "Leftspin App SDK — a byte-stable-prefix tool loop for mobile AI features. Import it into your own backend.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/odtboun/leftspin-harness.git"
+    "url": "git+https://github.com/odtboun/app-sdk.git"
   },
-  "homepage": "https://github.com/odtboun/leftspin-harness#readme",
+  "homepage": "https://github.com/odtboun/app-sdk#readme",
   "bugs": {
-    "url": "https://github.com/odtboun/leftspin-harness/issues"
+    "url": "https://github.com/odtboun/app-sdk/issues"
   },
   "keywords": [
+    "leftspin",
+    "sdk",
     "llm",
-    "harness",
     "prompt-caching",
     "tool-calling",
     "agents",
@@ -35,7 +36,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "app-harness": "./dist/cli.js"
+    "leftspin": "./dist/cli.js"
   },
   "files": [
     "dist",

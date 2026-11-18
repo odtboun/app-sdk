@@ -3,6 +3,20 @@
 Two things in this file matter before an upgrade: **journal schema** and **packing**. Both are
 explained in [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 0.4.0
+
+Renamed: `app-harness` → `leftspin-sdk` (bin `leftspin`), product "App SDK"; the `app-harness`
+name now belongs to the hosted service, the App Harness. No API changes.
+
+**Journal schema 2** — unchanged. No migration.
+
+**Packing** — unchanged, so `appPrefixHash` for an unchanged context is byte-identical and this
+is not an upgrade that cold-starts the provider cache.
+
+What moves for an integrator: the import specifier (`from "leftspin-sdk"`), the install line,
+and the command name (`npx leftspin init`, not `npx app-harness init`). Every export, option,
+type and error code is the same; `docs/UPGRADING.md` §1a is the checklist.
+
 ## 0.3.0
 
 From the first generative-media integration (an iOS app on fal.ai: image generation and

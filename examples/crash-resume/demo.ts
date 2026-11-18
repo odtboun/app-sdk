@@ -10,7 +10,7 @@
  *
  * The window demonstrated is the dangerous one: the journal holds the *intent* (tool,
  * args, idempotency key), the effect happened at the payment provider, and the process
- * died before the *result* was written. On resume the harness sees an intent with no
+ * died before the *result* was written. On resume the SDK sees an intent with no
  * result, asks `reconcile(key)` before doing anything, and finds the charge.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,7 +60,7 @@ const charge: Tool = {
   },
   /**
    * Look the effect up by key instead of doing it again. This is what makes a
-   * `reconcilable` tool safe across a crash: the harness calls it before re-running.
+   * `reconcilable` tool safe across a crash: the SDK calls it before re-running.
    */
   async reconcile(idempotencyKey: string) {
     const found = charges().find((c) => c.key === idempotencyKey);
