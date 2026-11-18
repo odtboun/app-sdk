@@ -7,6 +7,13 @@ cache hits and cost per run.
 
 No account, no network, no daemon, no working directory. Zero runtime dependencies.
 
+**Not an agent harness.** A harness owns the envelope — a session, a shell, a browser, a
+conversation, an operator. This package has none of those: it has no tools of its own, no
+session, and no process. It runs the loop a general-purpose harness cannot: one app action,
+inside your request, with your tools, a durable journal and a cost ceiling. When someone says
+"harness" in the agent world they mean the envelope; the hosted envelope that runs this same
+loop across users is **the Leftspin Harness**, a separate service.
+
 ```bash
 npm i app-harness
 npx app-harness init
