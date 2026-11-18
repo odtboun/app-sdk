@@ -1,4 +1,4 @@
-# App Harness
+# App SDK
 
 A **byte-stable-prefix tool loop** for mobile AI features. A library, not a program: import the loop
 into your own backend — an Express handler, a Lambda, a worker — and it assembles your app's context
@@ -8,16 +8,16 @@ cache hits and cost per run.
 No account, no network, no daemon, no working directory. Zero runtime dependencies.
 
 **Not an agent harness.** A harness owns the envelope — a session, a shell, a browser, a
-conversation, an operator. This package has none of those: it has no tools of its own, no
+conversation, an operator. The App SDK has none of those: it has no tools of its own, no
 session, and no process. It runs the loop a general-purpose harness cannot: one app action,
 inside your request, with your tools, a durable journal and a cost ceiling. When someone says
-"harness" in the agent world they mean the envelope; the hosted envelope that runs this same
-loop across users is **the Leftspin Harness**, a separate service.
+"harness" in the agent world they mean the envelope; **the App Harness** is our hosted service
+that runs this same loop across users — a separate product, with a name of its own.
 
 ```bash
-npm i app-harness
-npx app-harness init
-npx app-harness run "find flights from Istanbul to Lisbon"
+npm i leftspin-sdk
+npx leftspin init
+npx leftspin run "find flights from Istanbul to Lisbon"
 ```
 
 ```
@@ -32,11 +32,11 @@ run 100ad64c → ok
 That is a real run through the real loop with the mock provider: a tool round, a journal on disk, a
 cost line. Add `OPENAI_API_KEY=sk-…` and the same command runs against a real model.
 
-**Upgrading later** is `npm i app-harness@latest` and a restart: the journal on disk is migrated in
+**Upgrading later** is `npm i leftspin-sdk@latest` and a restart: the journal on disk is migrated in
 place when it is opened, old rows keep reading, and a downgrade is refused rather than guessed at.
 [`CHANGELOG.md`](CHANGELOG.md) says which releases touch the journal schema and which touch packing;
 [docs/UPGRADING.md](docs/UPGRADING.md) has the backup line, the rollback story, and what to do when you
-also run the runtime. `app-harness --version` prints what you are on.
+also run the App Harness. `leftspin --version` prints what you are on.
 
 ---
 
@@ -62,16 +62,16 @@ step, in integer micro-dollars, and reported as a metrics line — the same numb
 
 ## Two ways to run it
 
-| | **With the leftspin runtime** (recommended if you have no backend) | **Without it** — your own Node service |
+| | **With the App Harness** (recommended if you have no backend) | **Without it** — your own Node service |
 |---|---|---|
-| You write | nothing backend-shaped; the runtime *is* the backend | ~90 lines, see `examples/server/` |
+| You write | nothing backend-shaped; the App Harness *is* the backend | ~90 lines, see `examples/server/` |
 | Durability, isolation, quotas, metering | included and tested | the journal is local SQLite; isolation is your user id |
-| Tool calls (the model calling your API) | not yet | yes — that is what the harness is for |
+| Tool calls (the model calling your API) | not yet | yes — that is what the SDK is for |
 
 Both use the same `leftspin/` directory and the same prefix-cache design, so this is a
 deployment choice, not a rewrite.
 
-### Without a runtime: your own service
+### Without the App Harness: your own service
 
 `examples/server/server.mjs` is the whole thing, runnable, no framework and no dependencies:
 SSE with correct framing and buffering headers, an abort when the app disconnects, a user id
@@ -98,7 +98,7 @@ data: {"runId":"a767fa1e-…","status":"ok","costUsd":0.000015,"steps":1,…}
 The shape to copy into your own backend — the library does the rest:
 
 ```ts
-import { createHarness, openAICompatibleProvider, sqliteStore } from "app-harness";
+import { createHarness, openAICompatibleProvider, sqliteStore } from "leftspin-sdk";
 
 const harness = await createHarness({
   context: "./leftspin",                     // prompt, tool declarations and evals, in git
@@ -119,7 +119,7 @@ const result = await harness.run(
 **Read [`docs/DEPLOY.md`](docs/DEPLOY.md) before choosing a host.** The one rule: the journal
 needs a long-lived process with a writable disk. A serverless function keeps it in `/tmp`, so
 resume and exactly-once quietly stop being true while everything still appears to work.
-`examples/booking/run.ts` is the same harness as a CLI, if you want to see the loop without HTTP.
+`examples/booking/run.ts` is the same loop as a CLI, if you want to see it without HTTP.
 
 ### Watch a crash not double-charge
 
@@ -199,7 +199,7 @@ It is not the only one: `defineAppContext` builds the same object in memory, whi
 does, and what a server does when its tools are constructed rather than declared.
 
 ```ts
-import { createHarness, defineAppContext, memoryStore, openAICompatibleProvider } from "app-harness";
+import { createHarness, defineAppContext, memoryStore, openAICompatibleProvider } from "leftspin-sdk";
 
 const harness = await createHarness({
   context: defineAppContext({
@@ -258,7 +258,7 @@ export default {
 };
 ```
 
-The mode is the crash-recovery policy, and the harness refuses to guess:
+The mode is the crash-recovery policy, and the SDK refuses to guess:
 
 | Mode | Meaning | On resume after a crash |
 |---|---|---|
@@ -395,7 +395,7 @@ vendor's published rate to the cent.
 
 **Read this first if your app's work is a GPU job.** The speed and cache wins this package
 advertises scale with **model calls per user action** and **tokens per call**. At one call and
-zero tokens — which is every text-to-image, image-edit, video and TTS route — the harness is
+zero tokens — which is every text-to-image, image-edit, video and TTS route — the SDK is
 **1.0× on speed**, and the value is different: the journal, the accounting, the cost ceiling,
 and a retry that does not pay twice. Measured on a real media app: vendor time was 96–99% of
 wall clock and our overhead was ~0.1 s, so a 25.1 s baseline became 27.4 s and a 65.9 s
@@ -412,8 +412,8 @@ What that value looks like, per route:
 | "20 images and 40 s per user per day" | `usage({ userId })` over the journal |
 | nothing double-charged after a crash | intent before effect, `reconcile` after (`examples/crash-resume/`) |
 
-The normative contract is [`docs/MEDIA.md`](docs/MEDIA.md) — one document, implemented on both sides of
-the harness boundary. Everything below follows from a single rule:
+The normative contract is [`docs/MEDIA.md`](docs/MEDIA.md) — one document, implemented on both sides:
+this SDK and the App Harness. Everything below follows from a single rule:
 
 **Bytes never enter the prefix.** The app prefix is byte-stable across every user and every request; a
 photo, a clip or a recording is unique per request. Put one in the system prompt and the prefix cache
@@ -429,9 +429,9 @@ An attachment cannot change `appPrefixHash`. That is a test (`test/media.test.ts
 ### Attach a file
 
 ```bash
-app-harness init
-app-harness run "what is on this receipt" --image ./receipt.png   # --image/--audio/--video, repeatable
-app-harness describe --image ./receipt.png                        # what that run will send
+leftspin init
+leftspin run "what is on this receipt" --image ./receipt.png  # --image/--audio/--video, repeatable
+leftspin describe --image ./receipt.png                       # what that run will send
 ```
 
 ```
@@ -460,7 +460,7 @@ thing.
 ### The media loop, in one screen
 
 ```ts
-import { createHarness, falStorage, mockMediaProvider } from "app-harness";
+import { createHarness, falStorage, mockMediaProvider } from "leftspin-sdk";
 
 const harness = await createHarness({
   context: "./leftspin",
@@ -504,7 +504,7 @@ order is a test (`test/video.test.ts`):
 3. **fail closed** — `media_unsupported`, naming both routes in the message.
 
 ```bash
-app-harness run "what happens in this clip" --video ./clip.mp4 --no-video-in --media mock
+leftspin run "what happens in this clip" --video ./clip.mp4 --no-video-in --media mock
 ```
 
 ```
@@ -567,7 +567,7 @@ same crash discipline the booking example uses for a seat. The declarations live
 any other tool (`tools/generate_image.yaml`); the handlers come from the media provider:
 
 ```ts
-import { createHarness, mockProvider, mockMediaProvider } from "app-harness";
+import { createHarness, mockProvider, mockMediaProvider } from "leftspin-sdk";
 
 const harness = await createHarness({
   context: "./leftspin",          // declares tools/generate_image.yaml
@@ -582,7 +582,7 @@ result.metrics.mediaCostUsd;    // 0.003
 ```
 
 ```
-$ app-harness run "generate an image of a cat" --media mock
+$ leftspin run "generate an image of a cat" --media mock
 [tool] generate_image {"prompt":"generate an image of a cat"}
 [result] ok
 [artifact] att_95819dcfe165 image (image/png) · mock/mock-png-v1 · $0.003000 · generate_image
@@ -649,7 +649,7 @@ never sent empty. `result_paths` is a list because vendors disagree (`{output}` 
 one POST; `queue` is submit → poll → fetch.
 
 ```bash
-app-harness call video_understanding --video ./clip.mp4 "what happens in this clip?"
+leftspin call video_understanding --video ./clip.mp4 "what happens in this clip?"
 ```
 ```
 mock/mock-video-understanding-v1 · video_understanding · 3 seconds · $0.006000
@@ -659,7 +659,7 @@ clip.mp4 is a short clip with no audio track, described without decoding it. It 
 A vendor this package has never heard of — its own model, field names and price, in one flag:
 
 ```bash
-app-harness call video_understanding --video ./clip.mp4 "what happens?" \
+leftspin call video_understanding --video ./clip.mp4 "what happens?" \
   --binding '{"capability":"video_understanding","provider":"acme","model":"acme/vision-7b",
     "endpoint":"mock://local/video_understanding","transport":"sync",
     "auth":{"header":"","scheme":"","env":""},
@@ -681,7 +681,7 @@ out.text;        // "…"
 out.costMicros;  // 6000 — 3 s × 2,000 µ$, from the row's unit and price
 ```
 
-`app-harness describe` prints the table, the local equivalent of the runtime's `GET /v1/models`; a row whose
+`leftspin describe` prints the table, the local equivalent of the App Harness's `GET /v1/models`; a row whose
 key is missing shows as unavailable with the variable named. `test/bindings.test.ts` runs a made-up vendor
 with different field names, a dotted path into an array and a price per minute through the *same*
 `invokeBinding` as Fal, which is the proof that no vendor is a code path. What a binding deliberately
@@ -690,12 +690,12 @@ cannot do — upload-then-call, OAuth, streaming, reranking, cheapest-that-works
 
 ## Benchmarks
 
-`app-harness bench` compares two prompt layouts on the same content and the same model: the packager's
+`leftspin bench` compares two prompt layouts on the same content and the same model: the packager's
 (stable prefix first) against the shape a hand-rolled `fetch` produces (timestamp first). Numbers come
 from provider usage, not from arithmetic on characters.
 
 ```
-$ app-harness bench --iterations 20
+$ leftspin bench --iterations 20
 
 mock · gpt-4o-mini · 20 requests/layout · simulated usage (mock provider)
 prefix ≈ 307 tokens (estimated from characters)
@@ -716,7 +716,7 @@ input, and how big the prefix is — so a 50% discount at a 300-token prefix is 
 tokens is where −62% comes from. Both are your provider's numbers to confirm:
 
 ```bash
-OPENAI_API_KEY=… app-harness bench --live --iterations 5
+OPENAI_API_KEY=… leftspin bench --live --iterations 5
 ```
 
 A live hit rate of 0 usually means the prefix is under the provider's ~1024-token minimum, or one byte
@@ -747,18 +747,18 @@ for await (const chunk of res.body!) {
 }
 ```
 
-Two rules: buffer until `\n\n`, and keep the trailing partial frame. The runtime's `GET /v1/runs/{id}/events`
+Two rules: buffer until `\n\n`, and keep the trailing partial frame. The App Harness's `GET /v1/runs/{id}/events`
 sends the same framing, so one parser covers both.
 
-## Running against a runtime (durability you cannot get on a laptop)
+## Running against the App Harness (durability you cannot get on a laptop)
 
 The same interface, one config change:
 
 ```ts
-import { createRemoteHarness } from "app-harness";
+import { createRemoteHarness } from "leftspin-sdk";
 
 const harness = await createRemoteHarness({
-  baseUrl: "https://your-runtime.example.com",
+  baseUrl: "https://app-harness.example.com",
   appKey: process.env.LEFTSPIN_APP_KEY!,     // publishable key — this runs on a client
   externalUserId: user.id,
 });
@@ -769,18 +769,18 @@ status read from `GET /v1/runs/:id` (the resource is authoritative; inferring "d
 event names breaks the first time the server adds one).
 
 Media crosses this boundary as **ids, never bytes**: `run({ attachments })` sends
-`attachments: ["att_…", …]` in the create body, so the runtime needs a blob store and an upload endpoint
+`attachments: ["att_…", …]` in the create body, so the App Harness needs a blob store and an upload endpoint
 (`POST /v1/attachments`, `docs/MEDIA.md` §2). A `media.generated` event on the stream is mapped into
-`result.artifacts`. Neither path is verified against a live runtime — the adapter is tested against the
-documented contract, and `mapEvent` is the hook for a runtime that says something new.
+`result.artifacts`. Neither path is verified against a live App Harness — the adapter is tested against the
+documented contract, and `mapEvent` is the hook for an App Harness that says something new.
 
-### Shipping the context to a runtime
+### Shipping the context to the App Harness
 
-`leftspin/` is the source of truth on your side, so the runtime takes a normalised snapshot of it rather
-than reading your files:
+`leftspin/` is the source of truth on your side, so the App Harness takes a normalised snapshot of it
+rather than reading your files:
 
 ```bash
-npx app-harness push --api https://your-runtime.example.com \
+npx leftspin push --api https://app-harness.example.com \
   --app app_… --secret-key sk_…          # or LEFTSPIN_API / LEFTSPIN_SECRET_KEY
 ```
 
@@ -800,15 +800,15 @@ and touches no socket, which is what CI does.
 Not a limitation to discover later — the list is the design.
 
 - **Survive a dead machine.** Local runs resume from SQLite on the same box. Nothing survives the box.
-  That is what a runtime's Postgres journal is for.
-- **Serve many tenants safely.** The harness is single-tenant by construction; isolation, quotas and
+  That is what the App Harness's Postgres journal is for.
+- **Serve many tenants safely.** The SDK is single-tenant by construction; isolation, quotas and
   fairness belong to whatever is running it.
 - **Run untrusted code.** There is no sandbox here, and there will not be one. A `compute` tool is a
   tool you write against whatever provider you trust.
 - **Learn across users.** The outcome loop needs volume and cross-run data.
 - **Compact a 200k-token context.** Not the workload: a mobile request is a bounded prefix plus one
   user turn, and the lever is caching, not compaction.
-- **Push to a device.** Delivered by the app or the runtime, never by a library in the request path.
+- **Push to a device.** Delivered by the app or the App Harness, never by a library in the request path.
 - **Transcode or extract frames.** No ffmpeg, no image library. Video in is a hook you supply
   (`frameExtractor`), a description from a configured media provider, or a typed error; the mock's
   "video" output is a two-frame GIF, which is an animation, not a codec.
@@ -816,8 +816,8 @@ Not a limitation to discover later — the list is the design.
   `fetch` to assert the request bodies and the pre-fetch guards, which proves this package's half and not
   the service's. A live run is a manual step — `scripts/live-media.mjs` is that step, and it is what the
   table below records. It costs about $0.06 at the time of writing.
-- **Keep media durable.** The harness writes attachment bytes only where you point it (`blobs`); the
-  journal stores ids and metadata. Cross-machine media storage is the runtime's blob store.
+- **Keep media durable.** The SDK writes attachment bytes only where you point it (`blobs`); the
+  journal stores ids and metadata. Cross-machine media storage is the App Harness's blob store.
 - **Speak every vendor's dialect.** A binding is a URL, a static header, a field map and a result path.
   Upload-then-call vendors, OAuth or request signing, streaming output and model-specific
   post-processing are out (`docs/MODEL_BINDINGS.md` §8) — the first two need a new transport, the last
@@ -833,28 +833,28 @@ Not a limitation to discover later — the list is the design.
   `node:sqlite`.
 - Limits: `maxSteps` 6, `maxCostUsd` 0.25, tool timeout 10s, 4 parallel tool calls per step, a 4k-char
   user block; media: 8 attachments per run, 20 MB each, 64 MB total, and a mime allowlist per modality.
-  All override per harness or per run.
+  All override per instance or per run.
 - JSON Schema is a documented subset that **fails closed**: a keyword the validator cannot enforce is a
   config error at startup, never a silently ignored field.
 
 ## Commands
 
 ```bash
-app-harness init [dir]           # scaffold leftspin/ (never overwrites a prompt)
-app-harness run "<input>"        # one run, streamed, then a metrics line
-app-harness dev                  # interactive loop
-app-harness eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
-app-harness call <capability>    # one model binding: text, or an artifact id and its cost
-app-harness bench [--live]       # two prompt layouts, measured
-app-harness describe             # the context, its hashes, tools and their modes
-app-harness config               # resolved provider, model, paths
-app-harness push                 # upload the context to a runtime as a new version
+leftspin init [dir]           # scaffold leftspin/ (never overwrites a prompt)
+leftspin run "<input>"        # one run, streamed, then a metrics line
+leftspin dev                  # interactive loop
+leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
+leftspin call <capability>    # one model binding: text, or an artifact id and its cost
+leftspin bench [--live]       # two prompt layouts, measured
+leftspin describe             # the context, its hashes, tools and their modes
+leftspin config               # resolved provider, model, paths
+leftspin push                 # upload the context to the App Harness as a new version
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
 `--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
 `--live`, `--json`, `-q`; `call` adds `--binding`, `--param`, `--url`; `push` adds `--api`, `--app`,
-`--secret-key`, `--dry-run`. `app-harness help` for the full text.
+`--secret-key`, `--dry-run`. `leftspin help` for the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
 `LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`, `LEFTSPIN_MEDIA` (`mock | fal | none`), and for
@@ -864,11 +864,11 @@ in the working directory is read if present.
 ## From source
 
 ```bash
-git clone https://github.com/odtboun/leftspin-harness && cd leftspin-harness
+git clone https://github.com/odtboun/app-sdk && cd app-sdk
 npm install
 npm test                                   # node --test, no build step
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
-npm run build && npm pack --dry-run        # 100 kB tarball, MIT
+npm run build && npm pack --dry-run        # under 200 kB tarball, MIT
 ```
 
 `ARCHITECTURE.md` explains the write ordering, the crash windows and why the idempotency key is derived

@@ -1,7 +1,8 @@
 # AGENTS.md — read this before changing anything
 
-`app-harness` is a **library**, not a program: it is imported into someone's backend. That single
-fact decides most of the rules below.
+The **App SDK** (`leftspin-sdk`, bin `leftspin`) is a library, not a program: it is imported into
+someone's backend. That single fact decides most of the rules below, and the other one is that
+`app-harness` now names the hosted service — never this package.
 
 ## Hard rules
 
@@ -9,7 +10,7 @@ fact decides most of the rules below.
    `node:sqlite`. A new dependency needs a written reason in the PR and a plan to remove it; the answer
    to "we need a YAML parser" is "we have one, in `src/context/yaml.ts`".
 2. **No daemon, no working directory, no global mutable state.** Everything is per call. If a change
-   needs a background loop, a watcher, or a module-level cache, it belongs in the runtime, not here.
+   needs a background loop, a watcher, or a module-level cache, it belongs in the App Harness, not here.
 3. **Nothing volatile may enter the app prefix.** No clock, no request id, no user id, no
    map-iteration order. `assertPrefixStable` is the guard; `test/packager.test.ts` is the proof.
 4. **The step record is written after its tools ran.** Writing it earlier makes a crash look like a
@@ -33,9 +34,9 @@ npm test                     # node --test on the .ts sources; no build step
 npm run typecheck            # tsc --noEmit: strict, noUncheckedIndexedAccess
 npm run build && npm pack --dry-run
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
-node src/cli.ts --dir examples/booking/app-harness describe
-node src/cli.ts --dir examples/booking/app-harness push --dry-run   # the spec a runtime receives
-node src/cli.ts --dir examples/booking/app-harness run "generate an image" --image photo.png   # media in
+node src/cli.ts --dir examples/booking/leftspin describe
+node src/cli.ts --dir examples/booking/leftspin push --dry-run   # the spec the App Harness receives
+node src/cli.ts --dir examples/booking/leftspin run "generate an image" --image photo.png   # media in
 ```
 
 All of it must stay green, and it must stay fast (currently ~5s, because everything is local and the
@@ -59,7 +60,7 @@ src/providers/*.ts        OpenAI-compatible, Anthropic, and a deterministic mock
 src/media/*.ts            attachments, capability matrix, PNG/WAV/GIF writers, mock + Fal providers
 src/media/bindings.ts     ModelBinding: one executor for any model, sync|queue, field map, result paths
 src/media/s3.ts           S3/R2/MinIO blob store, SigV4 by hand (verified against MinIO)
-src/remote/client.ts      the same Harness interface against a runtime
+src/remote/client.ts      the same Harness interface against the App Harness
 src/eval/*.ts             evals and the benchmark
 src/cli.ts                init / run / dev / eval / bench / describe / config / push / call
 test/crash.test.ts        real process death — the most important test in the repo
@@ -69,7 +70,7 @@ examples/server/          the reference backend: SSE framing, abort, user id, jo
 examples/crash-resume/    SIGKILL inside a tool, then resume: one charge (see its README)
 docs/BENCH.md             how to measure a prefix cache live, what it cannot see, and the media parity table
 docs/PUBLISHING.md        the publish checklist (npm name, tarball, licence, smoke test)
-docs/UPGRADING.md         what an upgrade touches: package, journal schema, packing, runtime
+docs/UPGRADING.md         what an upgrade touches: package, journal schema, packing, the App Harness
 CHANGELOG.md              one entry per release; say 'journal schema' and 'packing' when they move
 docs/DEPLOY.md            host rules: long-lived process, writable disk, and the serverless trap
 ```
@@ -123,12 +124,12 @@ docs/DEPLOY.md            host rules: long-lived process, writable disk, and the
 
 ## Known gaps (do not claim these)
 
-- **Cross-machine durability.** A local run resumes on the same box only. That is the runtime's job.
+- **Cross-machine durability.** A local run resumes on the same box only. That is the App Harness's job.
 - **Multi-tenancy, quotas, fairness.** Single-tenant by construction.
 - **Sandboxed code execution.** There is none here, and there will not be one in this package.
 - **Proactive runs.** `trigger` is recorded, but nothing schedules or fires a run.
 - **Live provider verification in CI.** CI runs the mock and a local HTTP server. `bench --live` and a
   real key are a manual step: do not write "verified against OpenAI/Anthropic" without that run.
-- **The remote adapter is tested against the documented contract**, not against a running runtime. If
-  the runtime's shapes move, `mapEvent` and `metricsFrom` in `src/remote/client.ts` are the two places
-  to reconcile.
+- **The remote adapter is tested against the documented contract**, not against a running App Harness.
+  If the App Harness's shapes move, `mapEvent` and `metricsFrom` in `src/remote/client.ts` are the two
+  places to reconcile.

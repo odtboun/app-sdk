@@ -121,7 +121,7 @@ Two cache breakpoints (Anthropic reads them as `cache_control`, OpenAI ignores t
 automatically above its threshold):
 
 1. `appPrefix` — identical for every user of the app, so it hits across the whole user base.
-2. `userBlock` — frozen at run start. Mutating it mid-run would invalidate the prefix, so the harness
+2. `userBlock` — frozen at run start. Mutating it mid-run would invalidate the prefix, so the SDK
    never does; a new day, a new session or an explicit refresh is what changes it.
 
 The prefix must be a pure function of the app context. `assertPrefixStable` refuses CR, trailing
@@ -131,13 +131,13 @@ can appear in it.
 
 ## 7. Concurrency and state
 
-- **No module state.** Two harnesses in one process share nothing. The mock provider's prefix cache is
+- **No module state.** Two instances in one process share nothing. The mock provider's prefix cache is
   per instance for exactly this reason.
 - **One writer per run.** The journal assumes a single run owner; `node:sqlite` in WAL mode gives
   concurrent readers and one writer per process, with `busy_timeout` for the multi-process case.
 - **Bounded parallelism inside a step.** Tool calls in one step are independent by construction, but
   they share a rate limit and a wallet, so at most `maxConcurrentTools` (default 4) run at once.
-- **No queue, no scheduler.** Runs are independent; serialising per `(app, user)` is the runtime's job,
+- **No queue, no scheduler.** Runs are independent; serialising per `(app, user)` is the App Harness's job,
   because a library cannot hold a lock that outlives its process.
 
 ## 8. Durability, stated honestly
@@ -146,7 +146,7 @@ can appear in it.
 transaction. If you need the stronger guarantee it is one pragma away and it costs a write per step.
 
 Local runs resume from SQLite **on the same machine**. Nothing survives the machine. That is the line
-between this package and a runtime, and it is deliberate: cross-machine durability means leases,
+between this package and the App Harness, and it is deliberate: cross-machine durability means leases,
 fencing and a shared journal, which is a different product with a different failure surface.
 
 ## 9. Deliberately absent
@@ -154,7 +154,7 @@ fencing and a shared journal, which is a different product with a different fail
 | Not here | Why | Where it belongs |
 |---|---|---|
 | Sandbox / code execution | a library that ships a shell becomes a security product | the app, or a `compute` tool against a provider it trusts |
-| Multi-tenancy, quotas, fairness | needs a shared journal and a scheduler | the runtime |
+| Multi-tenancy, quotas, fairness | needs a shared journal and a scheduler | the App Harness |
 | Context compaction | the workload is a bounded prefix plus one user turn | nowhere — the lever is caching |
 | Plugins / tool marketplace | the maintenance bill without the community | nowhere in v1 |
 | Retries of a whole run | the journal, not a supervisor, decides what to redo | the caller: `run({ runId })` |
@@ -167,9 +167,9 @@ queued. Each one is a design decision with a cost, not a missing feature:
 | Asked for | Why not | What to do instead |
 |---|---|---|
 | A second event vocabulary inside the loop (e.g. `reasoning` / `usage` events alongside the existing ones) | two vocabularies drift, and every consumer has to handle both; the `Event` union is the contract a UI streams | put provider-specific payloads on the existing event that owns them (`usage` on the usage chunk, receipts on `metrics.providerCostUsd`) |
-| `RunInput.tools` — a tool registry per run | a tool set that varies per request makes the prefix vary per request, which is the cache bug this package exists to prevent; it also makes two runs' journals incomparable | register tools once at construction; one harness per app is the shape |
+| `RunInput.tools` — a tool registry per run | a tool set that varies per request makes the prefix vary per request, which is the cache bug this package exists to prevent; it also makes two runs' journals incomparable | register tools once at construction; one instance per app is the shape |
 | A cross-run trace store / an aggregation service in the library | that is a backend, with retention, indexes and an operator; shipping a half of one is worse than shipping none | the journal is a table; query it (see `docs/BENCH.md` for the two queries that matter) |
-| "One journal per user" as a supported pattern | it multiplies files, breaks budget and quota accounting, and makes the safety of a side effect depend on a filename | one harness, many users: `ctx.user` is on every tool context, and isolation is the caller's identifier |
+| "One journal per user" as a supported pattern | it multiplies files, breaks budget and quota accounting, and makes the safety of a side effect depend on a filename | one instance, many users: `ctx.user` is on every tool context, and isolation is the caller's identifier |
 
 The pattern behind all four: this package owns the loop and the journal, and refuses to own
 a *second* copy of anything the platform already owns — tool registries, trace stores,
@@ -199,9 +199,9 @@ changed:
 9. **`bench` prints the cache discount and prefix size alongside the delta.** §8's −62% is a specific
    setup (6k prefix, 90% cache discount); a number without its setup gets transferred to setups where it
    does not hold.
-10. **`HttpStore` became `RemoteHarness`.** The runtime's journal is not shaped like this package's
+10. **`HttpStore` became `RemoteHarness`.** The App Harness's journal is not shaped like this package's
     `Store`, and pretending it was would have been a broken abstraction. What matters for §M4 —
-    "the same app runs locally and against the runtime with a single config change" — is the `Harness`
+    "the same app runs locally and against the App Harness with a single config change" — is the `Harness`
     interface, and that is honoured.
 
 ## 11. Media: why it lives in the tail, and why it is a tool
@@ -234,7 +234,7 @@ fails before it starts, which is the honest outcome.
 
 **Generation is a tool because it is a side effect.** It costs money, it cannot be undone, and a resumed
 run must not do it twice. So the four media tools are declared in `tools/*.yaml` like any other (the
-harness registers handlers only for names the context declares), run with mode `reconcilable`, and write
+SDK registers handlers only for names the context declares), run with mode `reconcilable`, and write
 their artifact to the caller's `BlobStore` *before* returning. Reconcile reads that record by
 `sha256(idempotency key)`, so a process that dies between the provider call and the step record replays
 the artifact id instead of paying again — `test/fixtures/media-runner.ts` kills a child inside the

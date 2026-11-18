@@ -1,6 +1,6 @@
-# Media: image, audio and video across the harness boundary
+# Media: image, audio and video — one contract, both sides
 
-Normative. Both sides implement this document: `leftspin-harness` (TypeScript) and the runtime
+Normative. Both sides implement this document: `leftspin-sdk` (TypeScript) and the App Harness
 (`mobile-agent-backend`, see `docs/HARNESS_RUNTIME_CONTRACT.md` §2.6). Field names and JSON shapes here are
 the contract; anything marked **not in v1** is deliberately absent, not forgotten.
 
@@ -25,7 +25,7 @@ convention: *an attachment must not change `appPrefixHash`*.
 ## 2. Attachment
 
 The unit of media is an **attachment**: a reference plus metadata. The bytes live in the blob store (the
-runtime) or on the caller's disk (the harness); the journal stores the reference, never the bytes.
+App Harness) or on the caller's disk (the SDK); the journal stores the reference, never the bytes.
 
 ```json
 {
@@ -43,7 +43,7 @@ runtime) or on the caller's disk (the harness); the journal stores the reference
 
 | Field | Required | Notes |
 |---|---|---|
-| `id` | yes | Stable reference (runtime artifact id, content hash, or opaque key). What the journal keeps. |
+| `id` | yes | Stable reference (App Harness artifact id, content hash, or opaque key). What the journal keeps. |
 | `modality` | yes | `"image" \| "audio" \| "video"` |
 | `mime` | yes | Allowlist per modality, see §7 |
 | `name` | no | Shown to the model in the tail block |
@@ -128,13 +128,13 @@ Whichever route runs, the video keeps its tail block, the bytes never enter the 
 records which route produced the text.
 
 **Fal needs a reachable URL.** Both Fal shapes take `video_url`, not inline bytes: an attachment must
-carry `url` (the runtime serves artifacts at `public_base_url`), or the call is `media_invalid` before any
+carry `url` (the App Harness serves artifacts at `public_base_url`), or the call is `media_invalid` before any
 spend. That is a deployment fact, not a limitation to discover later.
 
 ## 6. Media provider (generation, transcription, speech, video)
 
 Text providers answer text. Binary in *or* out beyond images/audio is a separate provider class, called
-from a **tool** (in the harness) or a **workflow step** (in the runtime), so it inherits durability and
+from a **tool** (in the SDK) or a **workflow step** (in the App Harness), so it inherits durability and
 exactly-once accounting.
 
 ```ts
@@ -225,7 +225,7 @@ Because `unit × quantity` is knowable **before** the call, the estimate is also
 check: `invoke({ budget: { maxCostUsd } })` refuses a call whose estimate exceeds the ceiling,
 before the run, the intent or the socket.
 
-Input attachments are not billed by the harness or the runtime — the provider bills them as tokens
+Input attachments are not billed by the SDK or the App Harness — the provider bills them as tokens
 (vision) or seconds (audio) and that already lands in `tokens_in`/`cache_read_tokens` from real usage.
 
 ## 9. Error codes
@@ -313,11 +313,11 @@ batch from every caller that checks for `error`.
 **A `sync` binding cannot be detached**: its answer *is* the response, so `wait: false` is
 refused with the transport named rather than silently blocking for a minute.
 
-## 13. Implementation notes (harness v1) — additive, not normative
+## 13. Implementation notes (SDK v1) — additive, not normative
 
 Recorded where §1–§11 left a choice to the implementation. Nothing above changes.
 
-1. **TypeScript field names.** §6's JSON block is the runtime's serialisation of a media result. In
+1. **TypeScript field names.** §6's JSON block is the App Harness's serialisation of a media result. In
    `src/types.ts` the same values are `MediaResult` fields: `bytes_len` → `bytes` (inherited from
    `Attachment`), `cost_micro_usd` → `costMicroUsd`. `duration_ms`, `cost_micro_usd`-style snake_case is
    kept only where §2 already fixed it (`Attachment.duration_ms`).
@@ -362,7 +362,7 @@ Recorded where §1–§11 left a choice to the implementation. Nothing above cha
     it keeps the attachment as-is instead of paying for a description. The CLI's `--no-video-in` flag exists
     to force route two in a local demo with exactly that provider; with a real provider it is unnecessary,
     because OpenAI and Anthropic do not take a clip.
-12. **Cost for a clip with no duration.** §8 bills understanding per second of video. The harness bills
+12. **Cost for a clip with no duration.** §8 bills understanding per second of video. The SDK bills
     `understandVideo`'s own `durationMs`, then `Attachment.duration_ms`, then **5 s** — never zero. The
     CLI reads the duration out of the MP4 `mvhd` box (`mp4DurationMs`, the same header-field approach as
     `imageSize`); WebM has no such reader, so a `.webm` bills the 5 s fallback.

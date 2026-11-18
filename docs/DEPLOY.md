@@ -1,4 +1,4 @@
-# Deploying the App Harness
+# Deploying your own backend with the App SDK
 
 Two ways to give a mobile app an AI backend, and the host rules that decide whether
 the guarantees survive contact with production.
@@ -7,26 +7,26 @@ the guarantees survive contact with production.
 
 ## 0. Pick a path first
 
-| | **With the leftspin runtime (recommended for most apps)** | **Without it: your own service** |
+| | **With the App Harness (recommended for most apps)** | **Without it: your own service** |
 |---|---|---|
-| What you write | nothing backend-shaped — the runtime *is* the backend | a service, like `examples/server/server.mjs` |
-| Setup | deploy one container, create an app, `app-harness push` your `leftspin/` | `npm i app-harness`, deploy your Node app |
-| The app talks to | the runtime (`POST /v1/session`, `POST /v1/runs`, SSE) | your service (`POST /chat`) |
+| What you write | nothing backend-shaped — the App Harness *is* the backend | a service, like `examples/server/server.mjs` |
+| Setup | deploy one container, create an app, `leftspin push` your `leftspin/` | `npm i leftspin-sdk`, deploy your Node app |
+| The app talks to | the App Harness (`POST /v1/session`, `POST /v1/runs`, SSE) | your service (`POST /chat`) |
 | SDK | Swift and TypeScript ship today | your own client code — it is HTTP |
 | Durability, isolation, quotas, metering, replay | included, tested (39 + 16 + 72 checks) | your job: the journal is local SQLite, isolation is your user id |
-| Cost | per run, metered by the runtime | infra + provider tokens |
-| Model calls your app's API (tool calls) | **not yet** — this is the reason to pick the other column | yes, that is what the harness does |
+| Cost | per run, metered by the App Harness | infra + provider tokens |
+| Model calls your app's API (tool calls) | **not yet** — this is the reason to pick the other column | yes, that is what the SDK does |
 | When to choose | chat, photo → text, image/audio in and out, no tools | the loop must call *your* API mid-run |
 
 Both paths share the same `leftspin/` context directory and the same raised prefix-cache
-design, so this is a deployment decision, not a rewrite: the harness can later point at
-the runtime (`createRemoteHarness`) without touching the prompt, the tools or the app's UI.
+design, so this is a deployment decision, not a rewrite: the SDK can later point at
+the App Harness (`createRemoteHarness`) without touching the prompt, the tools or the app's UI.
 
 ---
 
 ## 1. The host must be a long-lived process with a writable disk
 
-This is the whole section. The harness journals every step to SQLite before it does the
+This is the whole section. The App SDK journals every step to SQLite before it does the
 step, which is what makes a crash resumable and a side effect happen once. Put that
 journal on a filesystem that disappears and everything still *appears* to work — you
 just lose the guarantees silently, which is worse than an outage.
@@ -37,11 +37,11 @@ just lose the guarantees silently, which is worse than an outage.
 | Docker anywhere | **yes** | `docker run -v app-data:/data -e DATA_DIR=/data` |
 | AWS ECS / Fargate with EFS, Google Cloud Run with a volume | **yes** | same rule: the volume outlives the container |
 | AWS Lambda, Vercel functions, Netlify functions | **no, not as-is** | `/tmp` is per-invocation. The journal is lost between calls, so resume and exactly-once stop being true. Fixing it means implementing `Store` against a shared database — real work, not a flag |
-| Cloudflare Workers / Deno Deploy / edge runtimes | **no** | `node:sqlite` does not exist there. The harness needs Node |
-| Multiple replicas sharing one volume | **no** | SQLite has one writer. Run **one** instance; scale by giving each app its own service, or use the runtime |
+| Cloudflare Workers / Deno Deploy / edge runtimes | **no** | `node:sqlite` does not exist there. The App SDK needs Node |
+| Multiple replicas sharing one volume | **no** | SQLite has one writer. Run **one** instance; scale by giving each app its own service, or use the App Harness |
 
 Rule of thumb: if the process can be killed and restarted without losing a file it wrote,
-the harness is safe there.
+the App SDK is safe there.
 
 ## 2. Node version
 
@@ -74,12 +74,12 @@ Generated images, audio and clips are written through a `BlobStore`. `directoryB
 is for development; a redeploy deletes its contents, which shows up as broken images in
 the app a week later.
 
-`s3BlobStore` (exported from `app-harness`) speaks S3, R2, B2 and MinIO, signed by hand
+`s3BlobStore` (exported from `leftspin-sdk`) speaks S3, R2, B2 and MinIO, signed by hand
 (SigV4 over `node:crypto`, no SDK). It was verified against a real S3-compatible server:
 put, get, and a missing key returning `undefined` rather than throwing.
 
 ```ts
-import { createHarness, s3BlobStore, sqliteStore } from "app-harness";
+import { createHarness, s3BlobStore, sqliteStore } from "leftspin-sdk";
 
 const harness = await createHarness({
   context: "./leftspin",
@@ -99,7 +99,7 @@ const harness = await createHarness({
    stream and the app looks like it is waiting for a slow model.
 2. **Abort on disconnect.** `req.on("close", () => abort.abort())` and pass `signal`. Money
    stops when the app goes away, and the tool call stops too.
-3. **A stable user id.** The harness has no auth by design. It takes `user.id` — that is the
+3. **A stable user id.** The SDK has no auth by design. It takes `user.id` — that is the
    isolation, memory and metering boundary. Verify the caller's token with your existing
    auth and pass your own user id; never a client-supplied string.
 
@@ -112,7 +112,7 @@ const harness = await createHarness({
 - **Logs**: one line per run with `runId`, `status`, `costUsd`, `steps`,
   `cacheReadTokens` is enough to answer "why was the bill high" without a tracing stack.
 - **Provider keys** live only in the server environment. The app never sees one; that is
-  the entire reason the runtime and this pattern exist.
+  the entire reason the App Harness and this pattern exist.
 
 ## 7. Before you ship, check
 
@@ -122,4 +122,4 @@ const harness = await createHarness({
 - [ ] The bound is set: `maxCostUsd` per run and your own per-user quota, so one user cannot spend the month.
 - [ ] The app sends `x-user-id` from a verified session, not from a text field.
 - [ ] One replica, not two.
-- [ ] `npm i app-harness` resolves — it is unpublished today, so install from git or a tarball until it is.
+- [ ] `npm i leftspin-sdk` resolves — it is unpublished today, so install from git or a tarball until it is.

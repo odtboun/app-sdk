@@ -1,6 +1,6 @@
-# Measuring the cache: what `app-harness bench` does, and what it cannot
+# Measuring the cache: what `leftspin bench` does, and what it cannot
 
-The harness's central claim is economic: a byte-stable prefix is cheaper than a prompt that
+The App SDK's central claim is economic: a byte-stable prefix is cheaper than a prompt that
 changes on every request, because the provider charges a fraction of the price for the part
 it has already seen. That claim is testable, and this is how to test it on your own account
 instead of trusting a number from us.
@@ -19,8 +19,8 @@ of a system prompt is the single most common way to make a cacheable prompt unca
 it looks harmless in code review.
 
 ```bash
-app-harness bench --iterations 20            # mock provider: simulated usage, exact arithmetic
-OPENAI_API_KEY=… app-harness bench --live --iterations 20
+leftspin bench --iterations 20               # mock provider: simulated usage, exact arithmetic
+OPENAI_API_KEY=… leftspin bench --live --iterations 20
 ```
 
 `--live` costs real money: 2 layouts × iterations × the price of the prefix. Twenty
@@ -89,14 +89,14 @@ because the cache discount applies to input tokens and a GPU job has none.
 Measured on a real iOS media app (image generation and editing, short video, podcast audio), paired
 against the Flask + `fal_client` backend it replaced, three generations per route:
 
-| experiment | baseline | harness | verdict |
+| experiment | baseline | App SDK | verdict |
 |---|---|---|---|
 | image, text only | 25.1 s mean | 27.4 s mean | parity (signed deltas +11.0 / −7.8 / +3.8 s) |
 | image with a reference | 56.3 s / 52.2 s | 57.5 s / 28.3 s | parity, high variance |
 | podcast workflow | 65.9 s median | 65.4 s median | parity |
-| 5 s video (two routes) | vendor workflow broken | 60.4 s / 68.4 s median, 3/3 | harness only |
+| 5 s video (two routes) | vendor workflow broken | 60.4 s / 68.4 s median, 3/3 | SDK only |
 
-Vendor time was **96–99% of wall clock**; the harness's own overhead was ~0.1 s. Their prefix was
+Vendor time was **96–99% of wall clock**; the SDK's own overhead was ~0.1 s. Their prefix was
 196 estimated tokens and produced **0 cache reads**, which is the same floor this document describes
 above: provider caches start around 1k tokens.
 
