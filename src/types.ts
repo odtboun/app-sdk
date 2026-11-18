@@ -1020,7 +1020,7 @@ export interface Harness {
   /**
    * One model binding, outside the model loop: the same journaled step a media
    * tool gets, so a resumed run replays the artifact instead of paying twice, and
-   * `app-harness call` is this method with a print statement.
+   * `leftspin call` is this method with a print statement.
    *
    * Optional because a remote harness has to reach a runtime to do it — the local
    * one always has it.

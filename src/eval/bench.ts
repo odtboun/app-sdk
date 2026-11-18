@@ -209,7 +209,7 @@ export function formatBenchReport(report: BenchReport): string {
     lines.push("");
     lines.push("  The mock provider simulates prefix caching: it charges the cached rate for the");
     lines.push("  longest common prefix with the previous request, above the provider's minimum.");
-    lines.push("  Run `app-harness bench --live` for the same table against a real API.");
+    lines.push("  Run `leftspin bench --live` for the same table against a real API.");
   }
   return lines.join("\n");
 }

@@ -1184,7 +1184,7 @@ export function capabilityModality(capability: ModelCapability, attachment?: Att
   }
 }
 
-/** The table `app-harness describe` prints — the local equivalent of `GET /v1/models`. */
+/** The table `leftspin describe` prints — the local equivalent of the App Harness's `GET /v1/models`. */
 export interface BindingSummary {
   capability: ModelCapability;
   provider: string;

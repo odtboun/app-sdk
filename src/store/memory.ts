@@ -13,7 +13,7 @@ import type {
  *
  * It holds the same records the SQLite store does, in the same shapes, so
  * swapping the store changes durability and nothing else. It does not survive a
- * restart — which is the one honest difference, and the reason `app-harness run`
+ * restart — which is the one honest difference, and the reason `leftspin run`
  * defaults to SQLite while tests default to this.
  */
 export function memoryStore(): Store {

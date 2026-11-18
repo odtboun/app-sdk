@@ -123,7 +123,7 @@ test("a missing context explains how to create one", async () => {
   await withDir(async (dir) => {
     const { code, stderr } = run(["run", "hello"], dir);
     assert.equal(code, 1);
-    assert.match(stderr, /app-harness init/);
+    assert.match(stderr, /leftspin init/);
   });
 });
 
@@ -147,7 +147,7 @@ test("dev reads turns from stdin and reports each one", async () => {
       env: { ...process.env, NODE_NO_WARNINGS: "1", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", LEFTSPIN_PROVIDER: "" },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /app-harness dev/);
+    assert.match(result.stdout, /leftspin dev/);
     assert.match(result.stdout, /cost \$/);
   });
 });
@@ -297,7 +297,7 @@ test("call --detach submits, pending lists it, and --run finishes the same run",
     const match = /^pending\s+([0-9a-f-]{36})/m.exec(detached.stdout);
     assert.ok(match !== null, `expected a pending line, got: ${detached.stdout}`);
     const runId = match[1] as string;
-    assert.match(detached.stdout, /app-harness pending/);
+    assert.match(detached.stdout, /leftspin pending/);
 
     const listed = run(["--dir", ".", "pending"], dir);
     assert.equal(listed.code, 0, listed.stderr);

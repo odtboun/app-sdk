@@ -1,5 +1,5 @@
 /**
- * app-harness — the public surface.
+ * leftspin-sdk — the public surface.
  *
  * A library, not a program: you import `createHarness` into your own backend.
  * There is no daemon, no working directory, no global state, and nothing here

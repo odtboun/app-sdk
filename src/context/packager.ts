@@ -263,7 +263,7 @@ export function wireRecord(plan: CachePlan, ctx: AppContext): Record<string, unk
   };
 }
 
-/** Convenience for tests and `app-harness describe`. */
+/** Convenience for tests and `leftspin describe`. */
 export function prefixFingerprint(ctx: AppContext, opts: PlanOptions): string {
   return buildCachePlan(ctx, { input: "" }, opts).appPrefix.hash;
 }
