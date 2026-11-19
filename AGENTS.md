@@ -2,7 +2,8 @@
 
 The **App SDK** (`leftspin-sdk`, bin `leftspin`) is a library, not a program: it is imported into
 someone's backend. That single fact decides most of the rules below, and the other one is that
-`app-harness` now names the hosted service — never this package.
+`app-harness` now names the hosted service — never this package. The normative glossary lives at
+`app-harness/docs/NAMING.md`; if this file and that one disagree, the glossary wins.
 
 ## Hard rules
 
