@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.0 — hosted adoption
+
+The SDK could run a loop in your process and could talk to a deployment, but the two did not meet: the
+CLI had no hosted path, and three defects meant a hosted run could not succeed even by hand. This
+release is the seam.
+
+**Added**
+
+- `leftspin init --api <url> --app <id> --app-key sk_… --publishable-key pk_…`. It proves all three
+  before writing anything and scaffolds `leftspin/hosted.json` — the address and the publishable key,
+  never the secret. `--app-key` reads `LEFTSPIN_APP_KEY`; `--publishable-key` reads
+  `LEFTSPIN_PUBLISHABLE_KEY`.
+- `leftspin run` and `leftspin eval` use the deployment when `hosted.json` is present, and the local
+  loop otherwise. `--local` forces the local loop in a hosted directory.
+- `leftspin runs tail <run-id> --app <id>`: the control plane's paged event log, polled to the terminal
+  state.
+- `docs/HOSTED_QUICKSTART.md`: install → init → push → run → tail → eval, with the exact message every
+  failure produces.
+- `examples/before-after/`: the same 40-second media feature built by hand and built on the SDK, against
+  one fake vendor, with the line counts counted rather than estimated.
+
+**Fixed — each one broke a hosted run**
+
+- A string run input was posted as `{text}`, but the `chat` workflow reads `{message}`; every hosted run
+  failed with `input.message is required` and retried three times before giving up.
+- `GET /v1/runs/{id}` answers `{run, steps, artifacts, approvals, usage}`; the client read `status` from
+  the envelope, so a completed run was reported as `error` with a zero cost.
+- A key that does not match the app is a **403** on the control plane, and only 401 was mapped to
+  `app_key_mismatch`.
+- `--app-key` and `--publishable-key` were missing from the value-flag set, so they parsed as the
+  literal `"true"` and every request carried the wrong key.
+
+No existing export changed shape. `RemoteHarness.run` now sends the field the service reads and parses
+both the nested and the flat run body.
+
 Two things in this file matter before an upgrade: **journal schema** and **packing**. Both are
 explained in [docs/UPGRADING.md](docs/UPGRADING.md).
 

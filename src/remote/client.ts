@@ -228,7 +228,8 @@ export class RemoteHarness {
   ): Promise<{ runId: string; streamUrl?: string }> {
     const body: Record<string, unknown> = {
       workflow: this.options.workflow,
-      input: typeof input.input === "string" ? { text: input.input } : input.input,
+      // The chat workflow reads `input.message`; a string run input is that message.
+      input: typeof input.input === "string" ? { message: input.input } : input.input,
     };
     // Attachments travel as ids: bytes never cross this boundary inside a
     // request body (docs/MEDIA.md §2). This requires a runtime that knows how to
@@ -273,13 +274,22 @@ export class RemoteHarness {
       });
     }
     const body = (await response.json()) as Record<string, unknown>;
+    // The deployment answers `{ run, steps, artifacts, approvals, usage }`; a
+    // flat body is accepted too, because that is what an older build returned.
+    const nested = body["run"];
+    const root =
+      nested !== undefined && typeof nested === "object" && nested !== null
+        ? (nested as Record<string, unknown>)
+        : body;
     const record: { status: string; output?: unknown; reason?: string; usage?: Record<string, number> } = {
-      status: typeof body["status"] === "string" ? body["status"] : "failed",
+      status: typeof root["status"] === "string" ? root["status"] : "failed",
     };
-    if (body["output"] !== undefined) record.output = body["output"];
-    if (typeof body["reason"] === "string") record.reason = body["reason"];
-    if (body["usage"] !== undefined && typeof body["usage"] === "object" && body["usage"] !== null) {
-      record.usage = body["usage"] as Record<string, number>;
+    if (root["output"] !== undefined && root["output"] !== null) record.output = root["output"];
+    const reason = typeof root["reason"] === "string" ? root["reason"] : root["error"];
+    if (typeof reason === "string") record.reason = reason;
+    const usage = body["usage"] ?? root["usage"];
+    if (usage !== undefined && typeof usage === "object" && usage !== null) {
+      record.usage = usage as Record<string, number>;
     }
     return record;
   }

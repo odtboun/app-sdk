@@ -19,7 +19,7 @@ interface Fake {
   setRun: (patch: { status?: string; output?: unknown; usage?: Record<string, number> }) => void;
 }
 
-async function fakeRuntime(options: { sessionStatus?: number; events?: string[] } = {}): Promise<Fake> {
+async function fakeRuntime(options: { sessionStatus?: number; events?: string[]; nested?: boolean } = {}): Promise<Fake> {
   const calls: string[] = [];
   let runPatch: { status?: string; output?: unknown; usage?: Record<string, number> } = {};
 
@@ -62,14 +62,14 @@ async function fakeRuntime(options: { sessionStatus?: number; events?: string[] 
 
     if (url === "/v1/runs/run-1") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "run-1",
-          status: runPatch.status ?? "completed",
-          output: runPatch.output ?? "Hello",
-          usage: runPatch.usage ?? { tokens_in: 100, tokens_out: 5, cost_usd: 0.00001, ttft_ms: 120 },
-        }),
-      );
+      const run = {
+        id: "run-1",
+        status: runPatch.status ?? "completed",
+        output: runPatch.output ?? "Hello",
+      };
+      const usage = runPatch.usage ?? { tokens_in: 100, tokens_out: 5, cost_usd: 0.00001, ttft_ms: 120 };
+      // The deployment wraps the row: `{ run, steps, artifacts, approvals, usage }`.
+      res.end(JSON.stringify(options.nested === true ? { run, usage, steps: [], artifacts: [] } : { ...run, usage }));
       return;
     }
 
@@ -116,6 +116,19 @@ test("a remote run streams text and reads its outcome from the run resource", as
     assert.equal(ends.length, 1);
     assert.equal(result.events.at(-1)?.t, "run.end");
     assert.ok(result.events.some((e) => e.t === "step.start"));
+  } finally {
+    await fake.close();
+  }
+});
+
+test("the deployment's nested envelope is read as the run, not as a missing status", async () => {
+  const fake = await fakeRuntime({ nested: true });
+  try {
+    const harness = await createRemoteHarness({ baseUrl: fake.base, appKey: "pk_test", externalUserId: "u-1" });
+    const result = await harness.run({ input: "hi" });
+    assert.equal(result.status, "ok", "a completed run is ok, not an error");
+    assert.equal(result.output, "Hello");
+    assert.equal(result.metrics.tokensIn, 100);
   } finally {
     await fake.close();
   }

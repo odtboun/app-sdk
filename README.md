@@ -20,6 +20,13 @@ npx leftspin init
 npx leftspin run "find flights from Istanbul to Lisbon"
 ```
 
+Two ways to run it, same loop and same context:
+
+- **In your process** — what the block above does. Nothing to deploy.
+- **On an App Harness deployment** — `leftspin init --api … --app … --app-key sk_…`, then the same
+  `leftspin run` goes to the service. See [docs/HOSTED_QUICKSTART.md](docs/HOSTED_QUICKSTART.md) for
+  the five-minute path, the two keys, and every failure message.
+
 ```
 [tool] search {"query":"find me a flight to Lisbon"}
 [result] ok

@@ -109,3 +109,16 @@ ANTHROPIC_API_KEY=… npx leftspin run "hello"
 - Keep `@leftspin/harness` unpublished: that name was used during development and nothing
   should point at it. `app-harness` is not ours to publish either: it now names the hosted
   service, the App Harness.
+
+## 0.5.0 — recorded pack output
+
+```
+$ npm pack --dry-run --json
+name:    leftspin-sdk
+version: 0.5.0
+tarball: leftspin-sdk-0.5.0.tgz
+size:    325495 bytes
+files:   118
+top level: LICENSE, README.md, dist, docs, package.json, src
+```
+

@@ -20,7 +20,9 @@ import { buildCachePlan } from "./context/packager.ts";
 import { HarnessError, isHarnessError } from "./errors.ts";
 import { bench, formatBenchReport } from "./eval/bench.ts";
 import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
+import { hostedHarness, readHostedConfig, tailRun, validateHosted, writeHostedConfig } from "./hosted.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
+import type { Harness } from "./types.ts";
 import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic, mp4DurationMs } from "./media/attachments.ts";
 import { directoryBlobStore, memoryBlobStore } from "./media/blobs.ts";
 import {
@@ -69,6 +71,7 @@ Commands
   call <capability> "prompt"  one model binding: text, or an artifact id and its cost
   bench                   prefix-cache benchmark: harness layout vs naive
   push                    upload this app context to the App Harness (leftspin push --app <id>)
+  runs tail <id>          follow a run on a deployment (needs --app and the app key)
   pending                 media jobs submitted and not finished (the first question after a crash)
   describe                print the app context and its hashes
   config                  print the resolved provider, model and paths
@@ -99,9 +102,11 @@ Options
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
-  --api <url>             App Harness base URL for push (default: LEFTSPIN_API, else localhost:8080)
-  --app <id>              app id for push
+  --api <url>             App Harness base URL for init/run/runs/push (default: LEFTSPIN_API)
+  --app <id>              app id for init/run/runs/push (or LEFTSPIN_APP)
   --secret-key <sk_…>     app secret for push (prefer LEFTSPIN_SECRET_KEY)
+  --app-key <sk_…>        app secret for the control plane: init/runs tail (LEFTSPIN_APP_KEY)
+  --publishable-key <pk_…>  app publishable key, needed to create a run (LEFTSPIN_PUBLISHABLE_KEY)
   --dry-run               print what push would upload, send nothing
   --iterations <n>        bench: requests per layout (default 20)
   --live                  bench: use the real provider instead of the mock
@@ -113,6 +118,8 @@ Environment
   ANTHROPIC_API_KEY / ANTHROPIC_MODEL
   LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
   LEFTSPIN_API / LEFTSPIN_SECRET_KEY  (push)
+  LEFTSPIN_APP / LEFTSPIN_APP_KEY / LEFTSPIN_PUBLISHABLE_KEY  (init, run, runs tail)
+  LEFTSPIN_USER  (run --hosted: the external user id, default cli:local)
   FAL_KEY / FAL_IMAGE_MODEL / FAL_VIDEO_MODEL / FAL_TTS_MODEL / FAL_STT_MODEL  (--media fal)
   FAL_VIDEO_UNDERSTANDING_MODEL  (--media fal; default fal-ai/video-understanding)
   LEFTSPIN_MEDIA  (mock | fal | none)
@@ -120,6 +127,7 @@ Environment
 
 Examples
   leftspin init && leftspin run "find me a flight to Lisbon"
+  leftspin init --api https://harness.example.com --app <id> --app-key sk_… --publishable-key pk_…
   OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
   leftspin run "what is on this receipt?" --image ./receipt.png
   leftspin run "what happens in this clip?" --video ./clip.mp4 --no-video-in --media mock
@@ -168,6 +176,10 @@ const FLAGS_WITH_VALUES = new Set([
   "api",
   "app",
   "secret-key",
+  // `init --api` / `runs tail`: the app key and the publishable key take values
+  // for the same reason the three above do.
+  "app-key",
+  "publishable-key",
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -592,7 +604,9 @@ function metricsLine(result: {
 }
 
 async function cmdInit(args: Args): Promise<number> {
-  const target = resolve(args.positional[0] ?? CONTEXT_DIR);
+  const api = flag(args, "api");
+  if (api !== undefined) return await cmdInitHosted(args, api);
+  const target = resolve(args.positional[0] ?? flag(args, "dir") ?? CONTEXT_DIR);
   if (existsSync(join(target, "app.md"))) {
     process.stdout.write(`leftspin/: app.md already exists — nothing written.\n`);
     return 0;
@@ -674,9 +688,53 @@ Next:
   return 0;
 }
 
+/**
+ * `init --api`: the same scaffold, pointed at a deployment.
+ *
+ * It proves the address, the app id and the key before writing anything, because
+ * the next command is the one that fails if any of the three is wrong. The key is
+ * not written: `hosted.json` holds the address, and the control plane reads
+ * LEFTSPIN_APP_KEY at call time.
+ */
+async function cmdInitHosted(args: Args, api: string): Promise<number> {
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP");
+  const appKey = flag(args, "app-key") ?? env("LEFTSPIN_APP_KEY") ?? flag(args, "secret-key") ?? env("LEFTSPIN_SECRET_KEY");
+  const publishable = flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY");
+
+  if (app === undefined) {
+    throw new HarnessError("config_invalid", "init --api needs --app <id> (or LEFTSPIN_APP). It is the id in `leftspin apps list`.");
+  }
+  if (appKey === undefined) {
+    throw new HarnessError("config_invalid", "init --api needs --app-key sk_… (or LEFTSPIN_APP_KEY). That is the secret key printed when the app was created — not the publishable key.");
+  }
+
+  const overview = await validateHosted({ api, app, appKey });
+  const target = resolve(args.positional[0] ?? flag(args, "dir") ?? CONTEXT_DIR);
+  const path = await writeHostedConfig(target, {
+    api: api.replace(/\/+$/, ""),
+    app,
+    ...(publishable === undefined ? {} : { publishable_key: publishable }),
+  });
+
+  // The same files a local init writes: a hosted app still has a context.
+  const scaffoldArgs: Args = { ...args, flags: new Map([...args.flags].filter(([name]) => name !== "api")) };
+  await cmdInit(scaffoldArgs);
+
+  process.stdout.write(`\nHosted\n  api        ${api.replace(/\/+$/, "")}\n  app        ${app}\n  context    ${path}\n`);
+  if (typeof overview.runs === "number") process.stdout.write(`  so far     ${String(overview.runs)} run(s) on this app\n`);
+  if (publishable === undefined) {
+    process.stdout.write("  note: no --publishable-key, so `run` cannot create a run as a user yet (the secret key cannot).\n");
+  }
+  process.stdout.write(`\nNext:\n  export LEFTSPIN_APP_KEY=sk_…    # once per shell; never in a file\n  leftspin run "find me a flight to Lisbon"\n  leftspin runs tail <run-id> --app ${app}\n`);
+  return 0;
+}
+
 async function cmdRun(args: Args): Promise<number> {
   const input = args.positional.join(" ");
   if (input.trim() === "") throw new Error('run needs input, e.g. leftspin run "find me a flight"');
+
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  if (hosted !== null && !args.flags.has("local")) return await runHosted(args, hosted, input);
 
   const resolved = await resolveAll(args);
   if (resolved.note !== null) process.stderr.write(`note: ${resolved.note}\n`);
@@ -954,7 +1012,14 @@ async function cmdEval(args: Args): Promise<number> {
   const wanted = args.positional.length === 0 ? context.evals : args.positional;
   if (wanted.length === 0) throw new Error(`no evals found — add ${join(resolved.contextDir, "evals", "smoke.jsonl")}`);
 
-  const harness = await buildHarness(resolved, args);
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const harness =
+    hosted !== null && !args.flags.has("local")
+      ? ((await hostedHarness(hosted, {
+          publishableKey: flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY"),
+          externalUserId: flag(args, "user") ?? env("LEFTSPIN_USER") ?? "cli:eval",
+        })) as unknown as Harness)
+      : await buildHarness(resolved, args);
   let failed = 0;
   const reports = [];
 
@@ -1070,7 +1135,7 @@ async function cmdPush(args: Args): Promise<number> {
       `prefix    ${body.app_prefix_hash.slice(0, 16)} · ~${String(body.prefix_tokens_est)} tokens`,
       `tools     ${String(body.tools_inline)} inline, ${String(body.tools_declared)} declared`,
       "",
-      "next      leftspin runs --app " + app + " — the run will record this version and prefix",
+      "next      leftspin run \"…\" — the run will record this version and prefix; tail it with runs tail",
     ].join("\n") + "\n",
   );
   return 0;
@@ -1205,6 +1270,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdBench(args);
       case "push":
         return await cmdPush(args);
+      case "runs":
+        return await cmdRuns(args);
       case "pending":
         return await cmdPending(args);
       case "describe":
@@ -1227,3 +1294,69 @@ async function main(argv: string[]): Promise<number> {
 
 const exitCode = await main(process.argv.slice(2));
 process.exitCode = exitCode;
+
+/**
+ * `run` against a deployment: a publishable key, a user id, and the run id the
+ * deployment assigns. The tail hint is the point — a run outlives the terminal.
+ */
+async function runHosted(args: Args, hosted: { api: string; app: string; publishable_key?: string }, input: string): Promise<number> {
+  const remote = await hostedHarness(hosted, {
+    publishableKey: flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY"),
+    externalUserId: flag(args, "user") ?? env("LEFTSPIN_USER") ?? "cli:local",
+  });
+  const quiet = args.flags.has("quiet");
+
+  const result = await remote.run(
+    { input },
+    {
+      onEvent: (event) => {
+        if (quiet) return;
+        if (event.t === "text.delta") process.stdout.write(event.text);
+      },
+    },
+  );
+  if (!quiet) process.stdout.write("\n");
+
+  process.stdout.write(
+    [
+      `run ${result.runId} · ${result.status} · $${result.metrics.costUsd.toFixed(6)}`,
+      `  on ${hosted.api}, app ${hosted.app}`,
+      `  tail: leftspin runs tail ${result.runId} --app ${hosted.app}`,
+      "",
+    ].join("\n"),
+  );
+  return result.status === "ok" ? 0 : 1;
+}
+
+/** `runs tail <id>`: the control plane's paged event log, until the run is terminal. */
+async function cmdRuns(args: Args): Promise<number> {
+  const sub = args.positional[0];
+  if (sub !== "tail") throw new Error("usage: leftspin runs tail <run-id> [--app <id>]");
+  const runId = args.positional[1];
+  if (runId === undefined) throw new Error("runs tail needs a run id");
+
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? hosted?.api ?? "http://localhost:8080").replace(/\/+$/, "");
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP") ?? hosted?.app;
+  const appKey = flag(args, "app-key") ?? env("LEFTSPIN_APP_KEY") ?? flag(args, "secret-key") ?? env("LEFTSPIN_SECRET_KEY");
+
+  if (app === undefined) {
+    throw new HarnessError("config_invalid", "runs tail needs --app <id> (or LEFTSPIN_APP, or a leftspin/hosted.json from `leftspin init --api`).");
+  }
+  if (appKey === undefined) {
+    throw new HarnessError("config_invalid", "runs tail needs --app-key sk_… (or LEFTSPIN_APP_KEY). The publishable key cannot read the control plane.");
+  }
+
+  const result = await tailRun({
+    api,
+    app,
+    runId,
+    appKey,
+    onEvent: (event) => {
+      process.stdout.write(`${String(event.seq).padStart(3, " ")}  ${event.type}  ${JSON.stringify(event.data).slice(0, 160)}\n`);
+    },
+  });
+
+  process.stdout.write(`\n${runId} → ${result.status} (${String(result.events)} event(s))\n`);
+  return result.status === "completed" ? 0 : 1;
+}
