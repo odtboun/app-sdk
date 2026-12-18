@@ -21,6 +21,9 @@
 
 - `leftspin push` now reads `leftspin/hosted.json` for the API/app and accepts `LEFTSPIN_APP_KEY`
   (or `--app-key`), so the documented `init --api` → `push` flow works without repeating flags.
+- `tailRun` maps a 403 `app_disabled` to the non-retryable `app_disabled` error and 401/403 key
+  failures to `app_key_mismatch`; hosted CLI tests cover init --api, push, tail, provider, and usage
+  against a local stub server (278 tests).
 - `docs/HOSTED_QUICKSTART.md` reflects the real CLI: provider keys before the first run, hosted
   `push`, `usage`, and the actual failure messages.
 - Release hygiene: tarball ceiling is 400 kB for the 118-file (dist + src + docs) package;

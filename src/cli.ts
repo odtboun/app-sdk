@@ -626,7 +626,7 @@ function metricsLine(result: {
   ].join("\n");
 }
 
-async function cmdInit(args: Args): Promise<number> {
+async function cmdInit(args: Args, options: { quietNext?: boolean } = {}): Promise<number> {
   const api = flag(args, "api");
   if (api !== undefined) return await cmdInitHosted(args, api);
   const target = resolve(args.positional[0] ?? flag(args, "dir") ?? CONTEXT_DIR);
@@ -703,11 +703,14 @@ If the user asks about a refund:
   prompts/refund.md a playbook, loaded to the tail only when asked for
   evals/smoke.jsonl golden cases, beside the prompt they test
   data/             the journal (git-ignored)
-
+`);
+  if (options.quietNext !== true) {
+    process.stdout.write(`
 Next:
   leftspin run "find me a flight to Lisbon"    # works with no API key
   OPENAI_API_KEY=sk-... leftspin --provider openai run "hello"
 `);
+  }
   return 0;
 }
 
@@ -725,7 +728,7 @@ async function cmdInitHosted(args: Args, api: string): Promise<number> {
   const publishable = flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY");
 
   if (app === undefined) {
-    throw new HarnessError("config_invalid", "init --api needs --app <id> (or LEFTSPIN_APP). It is the id in `leftspin apps list`.");
+    throw new HarnessError("config_invalid", "init --api needs --app <id> (or LEFTSPIN_APP). Ask the operator for the app id.");
   }
   if (appKey === undefined) {
     throw new HarnessError("config_invalid", "init --api needs --app-key sk_… (or LEFTSPIN_APP_KEY). That is the secret key printed when the app was created — not the publishable key.");
@@ -741,7 +744,7 @@ async function cmdInitHosted(args: Args, api: string): Promise<number> {
 
   // The same files a local init writes: a hosted app still has a context.
   const scaffoldArgs: Args = { ...args, flags: new Map([...args.flags].filter(([name]) => name !== "api")) };
-  await cmdInit(scaffoldArgs);
+  await cmdInit(scaffoldArgs, { quietNext: true });
 
   process.stdout.write(`\nHosted\n  api        ${api.replace(/\/+$/, "")}\n  app        ${app}\n  context    ${path}\n`);
   if (typeof overview.runs === "number") process.stdout.write(`  so far     ${String(overview.runs)} run(s) on this app\n`);

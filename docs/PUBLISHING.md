@@ -35,7 +35,7 @@ after 72 hours. For the first public release:
 npm pack --dry-run
 ```
 
-Expect ~118 files and ~334 kB (the CI ceiling is 400 kB). The `files` field in `package.json`
+Expect ~118 files and ~335 kB (the CI ceiling is 400 kB). The `files` field in `package.json`
 decides this: `dist/` (compiled ESM plus `.d.ts`), `src/` (so source maps resolve and the TypeScript
 is readable), `docs/`, `README.md`, `LICENSE` and `package.json`. `test/` and `examples/` are not
 shipped.
@@ -49,7 +49,7 @@ tar -tzf leftspin-sdk-<version>.tgz | head -20
 
 ```bash
 npm run typecheck        # strict, noUncheckedIndexedAccess, erasableSyntaxOnly
-npm test                 # 276 tests, ~7s, no network, no live provider
+npm test                 # 278 tests, ~7s, no network, no live provider
 npm run build            # dist/, for consumers who prefer compiled output
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
 node examples/crash-resume/demo.ts crash && node examples/crash-resume/demo.ts resume
@@ -107,9 +107,8 @@ ANTHROPIC_API_KEY=… npx leftspin run "hello"
   so a broken link in the README is a broken link on the package page forever (until the next
   version).
 - 2FA on the npm account before the first publish, not after.
-- Keep `@leftspin/harness` unpublished: that name was used during development and nothing
-  should point at it. `app-harness` is not ours to publish either: it now names the hosted
-  service, the App Harness.
+- Keep `@leftspin/harness` unpublished: that was a development name; the public package is
+  `leftspin-sdk` and the hosted product is **Leftspin Cloud** (the App Harness is the engine).
 
 ## 0.6.0 — recorded pack output
 
@@ -118,7 +117,7 @@ $ npm run build && npm pack --dry-run --json
 name:    leftspin-sdk
 version: 0.6.0
 tarball: leftspin-sdk-0.6.0.tgz
-size:    334516 bytes
+size:    335067 bytes
 files:   118
 top level: LICENSE, README.md, dist, docs, package.json, src
 ```

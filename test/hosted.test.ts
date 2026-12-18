@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { hostedUsage, listAppSecrets, putAppSecret, validateHosted } from "../src/hosted.ts";
+import { hostedUsage, listAppSecrets, putAppSecret, tailRun, validateHosted } from "../src/hosted.ts";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
@@ -294,6 +294,117 @@ test("CLI: provider set fal reads FAL_KEY, stores it, and never prints the value
         });
         assert.notEqual(missing.code, 0);
         assert.match(missing.stderr, /provider set needs the key/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+test("tailRun maps 401/403/404 to the right error (disabled app is not a bad key)", async () => {
+  await withServer(
+    (req, res) => {
+      if (req.url === "/v1/admin/apps/app_1/runs/run_1/events?after=0") {
+        const key = req.headers["x-secret-key"];
+        if (key === "sk_disabled") {
+          json(res, 403, { error: { code: "app_disabled", message: "app_disabled: suspended" } });
+          return;
+        }
+        if (key === "sk_wrong") {
+          json(res, 403, { error: { code: "forbidden", message: "secret key does not match app" } });
+          return;
+        }
+        if (key === "sk_401") {
+          json(res, 401, { error: { code: "unauthorized", message: "missing key" } });
+          return;
+        }
+        if (key === "sk_404") {
+          json(res, 404, { error: { code: "not_found", message: "run not found" } });
+          return;
+        }
+        json(res, 200, { status: "completed", events: [] });
+        return;
+      }
+      json(res, 404, { error: { code: "not_found", message: "no" } });
+    },
+    async (base) => {
+      const tail = (appKey: string) =>
+        tailRun({ api: base, app: "app_1", runId: "run_1", appKey, intervalMs: 1, maxWaitMs: 1000 });
+      await assert.rejects(() => tail("sk_disabled"), (err: unknown) => {
+        const e = err as { code?: string; message?: string };
+        assert.equal(e.code, "app_disabled");
+        assert.match(String(e.message), /disabled/);
+        return true;
+      });
+      for (const key of ["sk_wrong", "sk_401"]) {
+        await assert.rejects(() => tail(key), (err: unknown) => {
+          const e = err as { code?: string; message?: string };
+          assert.equal(e.code, "config_invalid");
+          assert.match(String(e.message), /app_key_mismatch/);
+          return true;
+        });
+      }
+      await assert.rejects(() => tail("sk_404"), (err: unknown) => {
+        const e = err as { code?: string; message?: string };
+        assert.match(String(e.message), /run_not_found/);
+        return true;
+      });
+      const done = await tail("sk_test");
+      assert.deepEqual(done, { status: "completed", events: 0 });
+    },
+  );
+});
+
+test("CLI: init --api scaffolds + hosted.json; push uploads to the hosted API with LEFTSPIN_APP_KEY", async () => {
+  let pushed: Recorded | undefined;
+  await withServer(
+    (req, res) => {
+      if (req.method === "GET" && req.url === "/v1/admin/apps/app_1/overview" && req.headers["x-secret-key"] === "sk_test") {
+        json(res, 200, { runs: 0, users: 0, spend_micros: 0 });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/admin/apps/app_1/context" && req.headers["x-secret-key"] === "sk_test") {
+        pushed = req;
+        json(res, 200, {
+          version: 1,
+          created: true,
+          active: true,
+          app_prefix_hash: "abcdef0123456789abcdef0123456789",
+          prefix_tokens_est: 42,
+          tools_inline: 1,
+          tools_declared: 0,
+        });
+        return;
+      }
+      json(res, 404, { error: { code: "not_found", message: "no" } });
+    },
+    async (base) => {
+      const dir = await mkdtemp(join(tmpdir(), "leftspin-hosted-init-"));
+      try {
+        const init = await runCli(
+          ["init", "--api", base, "--app", "app_1", "--app-key", "sk_test", "--publishable-key", "pk_test"],
+          dir,
+        );
+        assert.equal(init.code, 0, init.stderr);
+        assert.match(init.stdout, /Hosted/);
+        assert.ok(!init.stdout.includes("OPENAI_API_KEY=sk-"), "hosted init must not print the local next block");
+        assert.ok(!init.stdout.includes("no --publishable-key"));
+        const hostedJson = JSON.parse(await readFile(join(dir, "leftspin", "hosted.json"), "utf8")) as {
+          api: string;
+          app: string;
+          publishable_key: string;
+        };
+        assert.deepEqual(hostedJson, { api: base, app: "app_1", publishable_key: "pk_test" });
+        assert.equal((await readFile(join(dir, "leftspin", "app.md"), "utf8")).length > 0, true);
+
+        const push = await runCli(["push"], dir, { LEFTSPIN_APP_KEY: "sk_test" });
+        assert.equal(push.code, 0, push.stderr);
+        assert.match(push.stdout, /pushed\s+1 · active/);
+        assert.ok(pushed, "push must reach the hosted API from hosted.json, not localhost");
+        assert.equal(pushed?.headers["x-secret-key"], "sk_test");
+        const spec = JSON.parse(pushed?.body ?? "{}") as { activate?: boolean; spec?: { tools?: unknown[] } };
+        assert.equal(spec.activate, true);
+        assert.equal(spec.spec?.tools?.length, 1);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

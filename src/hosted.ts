@@ -135,7 +135,7 @@ export async function validateHosted(options: {
   if (res.status === 404) {
     throw new HarnessError(
       "config_invalid",
-      `app_not_found: app ${options.app} is not on ${api} (404). Check the id in ${"`leftspin apps list`"} on the operator's machine.`,
+      `app_not_found: app ${options.app} is not on ${api} (404). Check the app id with the operator.`,
       { api, app: options.app, status: 404 },
     );
   }
@@ -224,11 +224,33 @@ export async function tailRun(options: {
         { cause: err },
       );
     }
-    if (res.status === 401) {
-      throw new HarnessError("config_invalid", `app_key_mismatch: ${api} rejected the app key (401).`, { api });
+    if (res.status === 401 || res.status === 403) {
+      // Same distinction as validateHosted: 403 can mean a wrong key or a suspended app.
+      let code: string | undefined;
+      if (res.status === 403) {
+        try {
+          const body = (await res.clone().json()) as { error?: { code?: string } };
+          code = body.error?.code;
+        } catch {
+          // non-JSON 403 is a key mismatch
+        }
+      }
+      if (code === "app_disabled") {
+        throw new HarnessError(
+          "app_disabled",
+          `app_disabled: app ${options.app} is disabled on ${api}. Ask the operator to re-enable it; keys and data are untouched.`,
+          { api, app: options.app, status: 403, runId: options.runId },
+        );
+      }
+      throw new HarnessError(
+        "config_invalid",
+        `app_key_mismatch: ${api} rejected the app key (${String(res.status)}) while tailing run ${options.runId}.`,
+        { api, app: options.app, status: res.status, runId: options.runId },
+      );
     }
     if (res.status === 404) {
       throw new HarnessError("config_invalid", `run_not_found: run ${options.runId} is not on app ${options.app} (404).`, {
+        api,
         app: options.app,
         runId: options.runId,
       });

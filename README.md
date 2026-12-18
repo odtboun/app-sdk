@@ -850,20 +850,29 @@ Not a limitation to discover later — the list is the design.
 
 ```bash
 leftspin init [dir]           # scaffold leftspin/ (never overwrites a prompt)
-leftspin run "<input>"        # one run, streamed, then a metrics line
+leftspin init --api <url> --app <id> --app-key sk_… --publishable-key pk_…
+                              # same scaffold + leftspin/hosted.json, pointed at a deployment
+leftspin run "<input>"        # one run, streamed, then a metrics line (--local forces in-process)
 leftspin dev                  # interactive loop
 leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
 leftspin call <capability>    # one model binding: text, or an artifact id and its cost
 leftspin bench [--live]       # two prompt layouts, measured
 leftspin describe             # the context, its hashes, tools and their modes
 leftspin config               # resolved provider, model, paths
-leftspin push                 # upload the context to the App Harness as a new version
+leftspin push                 # upload the context to the deployment (uses hosted.json + LEFTSPIN_APP_KEY)
+leftspin runs tail <id>       # follow a run on the deployment until terminal
+leftspin provider set <name>  # store an app provider key on the deployment (openrouter, fal, or <name>)
+leftspin provider list        # list stored provider key names + versions
+leftspin usage                # app plan/caps/spend + one user's usage (--window day|week|month)
+leftspin pending              # media jobs submitted and not finished
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
 `--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
 `--live`, `--json`, `-q`; `call` adds `--binding`, `--param`, `--url`; `push` adds `--api`, `--app`,
-`--secret-key`, `--dry-run`. `leftspin help` for the full text.
+`--secret-key`, `--dry-run`; hosted commands add `--local`, `--app-key`, `--publishable-key`,
+`--window` (hosted commands default to `leftspin/hosted.json` + `LEFTSPIN_APP_KEY`). `leftspin help`
+for the full text.
 
 Env: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `LEFTSPIN_PROVIDER`, `LEFTSPIN_MODEL`,
 `LEFTSPIN_API_KEY`, `LEFTSPIN_API`, `LEFTSPIN_SECRET_KEY`, `LEFTSPIN_MEDIA` (`mock | fal | none`), and for
