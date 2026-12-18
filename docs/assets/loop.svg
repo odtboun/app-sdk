@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540">
+  <defs>
+    <pattern id="grid2" width="60" height="60" patternUnits="userSpaceOnUse">
+      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#000000" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#465d69"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="540" fill="#ffffff"/>
+  <rect width="1200" height="540" fill="url(#grid2)"/>
+
+  <text x="48" y="48" font-family="JetBrains Mono, Menlo, monospace" font-size="13" letter-spacing="2.6" fill="#04724d">ONE RUN · JOURNALED · RESUMABLE</text>
+
+  <!-- your app -->
+  <rect x="48" y="92" width="228" height="328" rx="6" fill="#ffffff" stroke="#9fb8bc" stroke-width="1.5"/>
+  <text x="70" y="128" font-family="JetBrains Mono, Menlo, monospace" font-size="11" letter-spacing="2" fill="#465d69">YOUR APP</text>
+  <text x="70" y="176" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="25" font-weight="600" fill="#000000">Your backend</text>
+  <text x="70" y="206" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#3e5966">Express, Lambda, worker —</text>
+  <text x="70" y="228" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" fill="#3e5966">the process you already run.</text>
+  <line x1="70" y1="258" x2="254" y2="258" stroke="#d9e2e4"/>
+  <text x="70" y="292" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#04724d">import {{ createHarness }}</text>
+  <text x="70" y="320" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#3e5966">await h.run({ input })</text>
+  <text x="70" y="374" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" fill="#3e5966">your auth · your DB of record</text>
+  <text x="70" y="396" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" fill="#3e5966">your UI and product logic</text>
+
+  <!-- arrow -->
+  <line x1="286" y1="256" x2="336" y2="256" stroke="#465d69" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- sdk loop -->
+  <rect x="346" y="92" width="480" height="328" rx="6" fill="#ffffff" stroke="#000000" stroke-width="1.8"/>
+  <text x="370" y="128" font-family="JetBrains Mono, Menlo, monospace" font-size="11" letter-spacing="2" fill="#04724d">LEFTSPIN APP SDK</text>
+  <text x="370" y="168" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="23" font-weight="600" fill="#000000">One loop, every step recorded</text>
+
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#0b0b0c">
+    <circle cx="378" cy="204" r="11" fill="#04724d"/><text x="374" y="209" font-family="JetBrains Mono, Menlo, monospace" font-size="11" fill="#ffffff">1</text>
+    <text x="402" y="210">Pack the context as a byte-stable prefix</text>
+    <circle cx="378" cy="242" r="11" fill="#04724d"/><text x="374" y="247" font-family="JetBrains Mono, Menlo, monospace" font-size="11" fill="#ffffff">2</text>
+    <text x="402" y="248">Call the model, stream the answer</text>
+    <circle cx="378" cy="280" r="11" fill="#04724d"/><text x="374" y="285" font-family="JetBrains Mono, Menlo, monospace" font-size="11" fill="#ffffff">3</text>
+    <text x="402" y="286">Run your tools inside a bounded loop</text>
+    <circle cx="378" cy="318" r="11" fill="#04724d"/><text x="374" y="323" font-family="JetBrains Mono, Menlo, monospace" font-size="11" fill="#ffffff">4</text>
+    <text x="402" y="324">Journal the step; resume after a crash</text>
+    <circle cx="378" cy="356" r="11" fill="#04724d"/><text x="374" y="361" font-family="JetBrains Mono, Menlo, monospace" font-size="11" fill="#ffffff">5</text>
+    <text x="402" y="362">Report TTFT, cache hit and cost per run</text>
+  </g>
+  <text x="370" y="396" font-family="JetBrains Mono, Menlo, monospace" font-size="12" fill="#465d69">no daemon · no session · no working directory</text>
+
+  <!-- arrow -->
+  <line x1="836" y1="256" x2="886" y2="256" stroke="#465d69" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- providers -->
+  <rect x="896" y="92" width="256" height="328" rx="6" fill="#ffffff" stroke="#9fb8bc" stroke-width="1.5"/>
+  <text x="918" y="128" font-family="JetBrains Mono, Menlo, monospace" font-size="11" letter-spacing="2" fill="#465d69">ANY MODEL</text>
+  <text x="918" y="176" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="25" font-weight="600" fill="#000000">Providers</text>
+  <text x="918" y="214" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#0b0b0c">OpenAI</text>
+  <text x="918" y="246" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#0b0b0c">Anthropic</text>
+  <text x="918" y="278" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#0b0b0c">any OpenAI-compatible</text>
+  <text x="918" y="310" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" fill="#0b0b0c">Fal media, image / audio</text>
+  <line x1="918" y1="336" x2="1130" y2="336" stroke="#d9e2e4"/>
+  <text x="918" y="364" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" fill="#3e5966">Your keys stay on your server.</text>
+  <text x="918" y="386" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" fill="#3e5966">Swap models with a binding.</text>
+
+  <line x1="48" y1="466" x2="1152" y2="466" stroke="#9fb8bc"/>
+  <text x="48" y="498" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#465d69">byte-stable prefix</text>
+  <text x="270" y="498" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#465d69">bounded tool loop</text>
+  <text x="486" y="498" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#465d69">cost ceiling</text>
+  <text x="652" y="498" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#465d69">crash-safe journal</text>
+  <text x="898" y="498" font-family="JetBrains Mono, Menlo, monospace" font-size="13" fill="#465d69">zero dependencies</text>
+</svg>

@@ -26,9 +26,9 @@
   against a local stub server (278 tests).
 - `docs/HOSTED_QUICKSTART.md` reflects the real CLI: provider keys before the first run, hosted
   `push`, `usage`, and the actual failure messages.
-- Release hygiene: tarball ceiling is 400 kB for the 118-file (dist + src + docs) package;
+- Release hygiene: tarball ceiling is 700 kB for the 122-file (dist + src + docs + README art) package;
   `package.json` and lockfile both 0.6.0 (`engines.node >=22.12`, author set); docs no longer reference
-  paths absent from this repo.
+  paths absent from this repo. README has a cover and loop diagram in `docs/assets/`.
 
 ## 0.5.0 — hosted adoption
 

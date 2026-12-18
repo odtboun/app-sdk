@@ -35,10 +35,10 @@ after 72 hours. For the first public release:
 npm pack --dry-run
 ```
 
-Expect ~118 files and ~335 kB (the CI ceiling is 400 kB). The `files` field in `package.json`
+Expect ~122 files and ~559 kB (the CI ceiling is 700 kB). The `files` field in `package.json`
 decides this: `dist/` (compiled ESM plus `.d.ts`), `src/` (so source maps resolve and the TypeScript
-is readable), `docs/`, `README.md`, `LICENSE` and `package.json`. `test/` and `examples/` are not
-shipped.
+is readable), `docs/` (including the README cover and loop diagram), `README.md`, `LICENSE` and
+`package.json`. `test/` and `examples/` are not shipped.
 
 ```bash
 npm pack                 # writes leftspin-sdk-<version>.tgz
@@ -117,7 +117,7 @@ $ npm run build && npm pack --dry-run --json
 name:    leftspin-sdk
 version: 0.6.0
 tarball: leftspin-sdk-0.6.0.tgz
-size:    335067 bytes
-files:   118
+size:    559266 bytes
+files:   122
 top level: LICENSE, README.md, dist, docs, package.json, src
 ```

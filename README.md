@@ -1,4 +1,12 @@
-# App SDK
+# Leftspin App SDK
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/odtboun/app-sdk/main/docs/assets/cover.png" alt="Leftspin App SDK — Run the AI loop inside your backend" width="100%" />
+</p>
+
+<p align="center">
+  <strong>Byte-stable-prefix tool loop for mobile AI features</strong> · MIT · zero runtime dependencies · Node 22.12+
+</p>
 
 A **byte-stable-prefix tool loop** for mobile AI features. A library, not a program: import the loop
 into your own backend — an Express handler, a Lambda, a worker — and it assembles your app's context
@@ -8,11 +16,11 @@ cache hits and cost per run.
 No account, no network, no daemon, no working directory. Zero runtime dependencies.
 
 **Not an agent harness.** A harness owns the envelope — a session, a shell, a browser, a
-conversation, an operator. The App SDK has none of those: it has no tools of its own, no
+conversation, an operator. The Leftspin App SDK has none of those: it has no tools of its own, no
 session, and no process. It runs the loop a general-purpose harness cannot: one app action,
-inside your request, with your tools, a durable journal and a cost ceiling. When someone says
-"harness" in the agent world they mean the envelope; **the App Harness** is our hosted service
-that runs this same loop across users — a separate product, with a name of its own.
+inside your request, with your tools, a durable journal and a cost ceiling. **Leftspin Cloud** is
+our managed product that runs this same loop across users — built on the App Harness engine, a
+separate product with a name of its own. You can run the SDK yourself or on Leftspin Cloud.
 
 ```bash
 npm i leftspin-sdk
@@ -22,12 +30,13 @@ npx leftspin run "find flights from Istanbul to Lisbon"
 
 Two ways to run it, same loop and same context:
 
-- **In your process** — what the block above does. Nothing to deploy.
-- **On an App Harness deployment** — `leftspin init --api … --app … --app-key sk_…`, store the app's
-  own provider key with `leftspin provider set openrouter` / `fal`, then `leftspin push`,
+- **In your own service** — what the block above does. Nothing to deploy; the journal lives next to
+  your process.
+- **On Leftspin Cloud (or any App Harness deployment)** — `leftspin init --api … --app … --app-key sk_…`,
+  store the app's own provider key with `leftspin provider set openrouter` / `fal`, then `leftspin push`,
   `leftspin run`, `leftspin runs tail` and `leftspin usage` all go to the service. See
   [docs/HOSTED_QUICKSTART.md](docs/HOSTED_QUICKSTART.md) for the five-minute path, the two keys,
-  provider setup, usage, and every failure message.
+  provider setup, usage, and every failure message. Cloud at [leftspinai.com/cloud](https://leftspinai.com/cloud).
 
 ```
 [tool] search {"query":"find me a flight to Lisbon"}
@@ -40,6 +49,10 @@ run 100ad64c → ok
 
 That is a real run through the real loop with the mock provider: a tool round, a journal on disk, a
 cost line. Add `OPENAI_API_KEY=sk-…` and the same command runs against a real model.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/odtboun/app-sdk/main/docs/assets/loop.png" alt="One run, journaled: your backend calls the Leftspin App SDK, which packs a byte-stable prefix, calls any model, runs your tools, journals each step, and reports TTFT, cache hit and cost." width="100%" />
+</p>
 
 **Upgrading later** is `npm i leftspin-sdk@latest` and a restart: the journal on disk is migrated in
 place when it is opened, old rows keep reading, and a downgrade is refused rather than guessed at.
@@ -71,16 +84,17 @@ step, in integer micro-dollars, and reported as a metrics line — the same numb
 
 ## Two ways to run it
 
-| | **With the App Harness** (recommended if you have no backend) | **Without it** — your own Node service |
+| | **In your own service** | **Managed on Leftspin Cloud** |
 |---|---|---|
-| You write | nothing backend-shaped; the App Harness *is* the backend | ~90 lines, see `examples/server/` |
-| Durability, isolation, quotas, metering | included and tested | the journal is local SQLite; isolation is your user id |
-| Tool calls (the model calling your API) | not yet | yes — that is what the SDK is for |
+| You write | your handler, ~90 lines — see `examples/server/` | nothing backend-shaped; the service is your backend |
+| Tools | yes — your handlers, the model calls them | chat + media; app tool calling is not hosted yet |
+| Journal, durability, cost | local SQLite journal; isolation is your user id | durable runs across app-closes and deploys, per-user isolation, quotas, metering |
+| Best for | teams that want the loop inside an existing backend | teams that want the same loop as a hosted service with keys off the device |
 
 Both use the same `leftspin/` directory and the same prefix-cache design, so this is a
 deployment choice, not a rewrite.
 
-### Without the App Harness: your own service
+### In your own service
 
 `examples/server/server.mjs` is the whole thing, runnable, no framework and no dependencies:
 SSE with correct framing and buffering headers, an abort when the app disconnects, a user id

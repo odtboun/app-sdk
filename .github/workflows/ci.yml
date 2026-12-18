@@ -58,5 +58,5 @@ jobs:
         run: |
           size=$(npm pack --dry-run --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log(j[0].size)})")
           echo "tarball: $size bytes"
-          # 0.6.0 ships dist + src + docs (source-mapped, readable offline): ~334 kB.
-          test "$size" -lt 400000
+          # 0.6.0 ships dist + src + docs (with README images): ~525 kB.
+          test "$size" -lt 700000
