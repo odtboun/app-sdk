@@ -25,7 +25,7 @@ repository (`docs/NAMING.md`); if this file and that one disagree, the glossary 
 6. **Every behaviour ships with the test that would have caught its absence**, and for anything real
    that test is behavioural — effect counts, hashes, event counts — not a response code.
 7. **Do not weaken the honesty sections.** `README.md → "What this cannot do"` and `ARCHITECTURE.md §10`
-   (deviations from the SDK design plan kept in the App Harness repository) are part of the product,
+   (deviations from the original SDK design notes) are part of the product,
    not decoration.
 
 ## Run it
