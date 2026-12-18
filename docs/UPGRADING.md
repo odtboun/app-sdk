@@ -16,8 +16,9 @@ npm i leftspin-sdk@latest          # or a pin: leftspin-sdk@0.2.0
 ```
 
 `dependencies` is `{}`, so there is nothing else to update, audit or pin. The published
-artifact is `dist/` (compiled ESM + `.d.ts`), `README.md`, `LICENSE` and `package.json`.
-Node `>=22.6` is required for `node:sqlite`; nothing else is.
+artifact is `dist/` (compiled ESM + `.d.ts`), `src/` (what the source maps point at), `docs/`,
+`README.md`, `LICENSE` and `package.json`.
+Node `>=22.12` is required for `node:sqlite` and `require(esm)`; nothing else is.
 
 Version policy, before 1.0:
 
@@ -102,7 +103,7 @@ Read `CHANGELOG.md` before upgrading and look for two words: **journal schema** 
 **packing** (see §4). Then, five minutes:
 
 ```bash
-npm test                                        # 268 tests, ~5s, no network
+npm test                                        # 276 tests, ~6s, no network
 node examples/crash-resume/demo.ts crash && node examples/crash-resume/demo.ts resume
 node examples/crash-resume/demo.ts report       # must print: charges 1
 ```
@@ -113,10 +114,10 @@ change that breaks anything breaks that.
 
 ## 4. If you also run the App Harness
 
-The packager exists twice — `src/context/packager.ts` here and `crates/harness/src/prompt.rs`
-there — and both must produce the same bytes for the same context. That is pinned by the
-conformance fixtures in `docs/SDK_HARNESS_CONTRACT.md` §6, and it is why "packing" is a
-release note you have to read:
+The packager exists twice — `src/context/packager.ts` here and the App Harness's
+`crates/harness/src/prompt.rs` there — and both must produce the same bytes for the same context.
+That is pinned by the conformance fixtures in the App Harness repository's
+`docs/SDK_HARNESS_CONTRACT.md` §6, and it is why "packing" is a release note you have to read:
 
 - **an SDK release that changes packing** is a breaking change for the hashes. Upgrade the
   App Harness image in the same window, then re-upload the context:

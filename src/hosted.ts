@@ -101,12 +101,34 @@ export async function validateHosted(options: {
     );
   }
 
-  // 403 is what this deployment answers for a key that does not match the app;
-  // 401 is what a missing one gets. Both mean the same thing to a reader.
-  if (res.status === 401 || res.status === 403) {
+  // 403 can mean "key does not match" or "app disabled" — the engine puts the code in
+  // the JSON body (`app_disabled`), so read it before blaming the key.
+  if (res.status === 403) {
+    let code: string | undefined;
+    try {
+      const body = (await res.clone().json()) as { error?: { code?: string } };
+      code = body.error?.code;
+    } catch {
+      // non-JSON 403 falls back to key mismatch below
+    }
+    if (code === "app_disabled") {
+      throw new HarnessError(
+        "app_disabled",
+        `app_disabled: app ${options.app} is disabled on ${api}. Ask the operator to re-enable it; keys and data are untouched.`,
+        { api, app: options.app, status: 403 },
+      );
+    }
     throw new HarnessError(
       "config_invalid",
-      `app_key_mismatch: ${api} rejected the app key for app ${options.app} (${String(res.status)}). Use the sk_ key printed when the app was created.`,
+      `app_key_mismatch: ${api} rejected the app key for app ${options.app} (403). Use the sk_ key printed when the app was created.`,
+      { api, app: options.app, status: 403 },
+    );
+  }
+  // 401 is what a missing or wrong key gets.
+  if (res.status === 401) {
+    throw new HarnessError(
+      "config_invalid",
+      `app_key_mismatch: ${api} rejected the app key for app ${options.app} (401). Use the sk_ key printed when the app was created.`,
       { api, app: options.app, status: 401 },
     );
   }
@@ -233,4 +255,209 @@ export async function tailRun(options: {
     `tail_timeout: run ${options.runId} is still ${status} after ${Math.round((options.maxWaitMs ?? 15 * 60_000) / 1000)}s. It keeps running; tail it again or open the workbench.`,
     { runId: options.runId, status },
   );
+}
+
+export interface AppSecretMeta {
+  name: string;
+  key_version: number;
+  updated_at: string;
+  legacy?: boolean;
+}
+
+/** The error shape the engine uses: `{error: {code, message}}`. */
+async function hostedError(
+  what: string,
+  api: string,
+  res: Response,
+  extra: Record<string, unknown> = {},
+): Promise<HarnessError> {
+  const text = await res.text().catch(() => "");
+  let code: string | undefined;
+  let message: string | undefined;
+  try {
+    const body = JSON.parse(text) as { error?: { code?: string; message?: string } };
+    code = body.error?.code;
+    message = body.error?.message;
+  } catch {
+    // non-JSON body: keep the status + snippet
+  }
+  if (res.status === 401) {
+    return new HarnessError(
+      "config_invalid",
+      `app_key_mismatch: ${api} rejected the key (401). Use the sk_ key from the app's claim, not the publishable pk_ key.`,
+      { api, status: 401, ...extra },
+    );
+  }
+  if (res.status === 403 && code === "app_disabled") {
+    return new HarnessError(
+      "app_disabled",
+      message ?? `app_disabled: the app is disabled on ${api}. Ask the operator to re-enable it.`,
+      { api, status: 403, ...extra },
+    );
+  }
+  if (res.status === 403) {
+    return new HarnessError(
+      "config_invalid",
+      `app_key_mismatch: ${api} rejected the app key (403). Use the sk_ key from the app's claim.`,
+      { api, status: 403, ...extra },
+    );
+  }
+  if (res.status === 404) {
+    return new HarnessError(
+      "config_invalid",
+      `${what}: ${api} answered 404. ${message ?? "Check the app id."}`,
+      { api, status: 404, ...extra },
+    );
+  }
+  if (res.status === 422) {
+    return new HarnessError(
+      "config_invalid",
+      `${what}: ${message ?? `${api} rejected the value`} (422).`,
+      { api, status: 422, ...extra },
+    );
+  }
+  return new HarnessError(
+    "provider_error",
+    `${what}: ${api} answered ${String(res.status)}${message !== undefined ? `: ${message}` : text === "" ? "" : `: ${text.slice(0, 200)}`}`,
+    { api, status: res.status, ...extra },
+  );
+}
+
+/**
+ * Store an app-level provider key (`llm_api_key`, `fal_api_key`, …). The value is sent
+ * once over HTTPS and never returned by any endpoint; only the name and version come back.
+ */
+export async function putAppSecret(options: {
+  api: string;
+  app: string;
+  appKey: string;
+  name: string;
+  value: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ name: string; key_version: number }> {
+  const api = options.api.replace(/\/+$/, "");
+  const doFetch = options.fetchImpl ?? fetch;
+  let res: Response;
+  try {
+    res = await doFetch(`${api}/v1/admin/apps/${options.app}/secrets/${encodeURIComponent(options.name)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-secret-key": options.appKey },
+      body: JSON.stringify({ value: options.value }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    const code = networkCode(err);
+    throw new HarnessError(
+      "config_invalid",
+      `api_unreachable: cannot reach ${api}${code === undefined ? "" : ` (${code})`}.`,
+      { api, code: code ?? null },
+      { cause: err },
+    );
+  }
+  if (!res.ok) throw await hostedError(`store ${options.name}`, api, res, { name: options.name });
+  return (await res.json()) as { name: string; key_version: number };
+}
+
+/** Secret names + versions for an app; never values. */
+export async function listAppSecrets(options: {
+  api: string;
+  app: string;
+  appKey: string;
+  fetchImpl?: typeof fetch;
+}): Promise<AppSecretMeta[]> {
+  const api = options.api.replace(/\/+$/, "");
+  const doFetch = options.fetchImpl ?? fetch;
+  let res: Response;
+  try {
+    res = await doFetch(`${api}/v1/admin/apps/${options.app}/secrets`, {
+      headers: { "x-secret-key": options.appKey },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    const code = networkCode(err);
+    throw new HarnessError(
+      "config_invalid",
+      `api_unreachable: cannot reach ${api}${code === undefined ? "" : ` (${code})`}.`,
+      { api, code: code ?? null },
+      { cause: err },
+    );
+  }
+  if (!res.ok) throw await hostedError("list provider keys", api, res);
+  const body = (await res.json()) as { secrets?: AppSecretMeta[] };
+  return body.secrets ?? [];
+}
+
+export interface UsageReport {
+  window: string;
+  user: {
+    cost_micros: number;
+    by_kind?: Array<{ kind: string; quantity: number; cost_micros: number; events: number }>;
+    by_unit?: Array<{ kind: string; unit: string; quantity: number; cost_micros: number; events: number }>;
+  };
+  app: {
+    spend_micros: number;
+    protected_users: number;
+    runs_this_month: number;
+    storage_bytes: number;
+    storage_limit_bytes: number;
+    limits: Record<string, unknown>;
+    plan: unknown;
+  };
+}
+
+/**
+ * `leftspin usage`: mint a session with the publishable key for one external user and
+ * read `GET /v1/usage`. The app block is the whole app; the user block is that user.
+ */
+export async function hostedUsage(options: {
+  api: string;
+  publishableKey: string;
+  externalUserId: string;
+  window: string;
+  fetchImpl?: typeof fetch;
+}): Promise<UsageReport> {
+  const api = options.api.replace(/\/+$/, "");
+  const doFetch = options.fetchImpl ?? fetch;
+  if (!["day", "week", "month"].includes(options.window)) {
+    throw new HarnessError("config_invalid", `--window must be day, week or month (got '${options.window}').`);
+  }
+  let session: Response;
+  try {
+    session = await doFetch(`${api}/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app_key: options.publishableKey, external_user_id: options.externalUserId }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    const code = networkCode(err);
+    throw new HarnessError(
+      "config_invalid",
+      `api_unreachable: cannot reach ${api}${code === undefined ? "" : ` (${code})`}.`,
+      { api, code: code ?? null },
+      { cause: err },
+    );
+  }
+  if (!session.ok) throw await hostedError("create session", api, session);
+  const body = (await session.json()) as { token?: string };
+  if (typeof body.token !== "string") {
+    throw new HarnessError("provider_error", "session: response had no token");
+  }
+  let res: Response;
+  try {
+    res = await doFetch(`${api}/v1/usage?window=${encodeURIComponent(options.window)}`, {
+      headers: { authorization: `Bearer ${body.token}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    const code = networkCode(err);
+    throw new HarnessError(
+      "config_invalid",
+      `api_unreachable: cannot reach ${api}${code === undefined ? "" : ` (${code})`}.`,
+      { api, code: code ?? null },
+      { cause: err },
+    );
+  }
+  if (!res.ok) throw await hostedError("read usage", api, res);
+  return (await res.json()) as UsageReport;
 }

@@ -23,9 +23,11 @@ npx leftspin run "find flights from Istanbul to Lisbon"
 Two ways to run it, same loop and same context:
 
 - **In your process** — what the block above does. Nothing to deploy.
-- **On an App Harness deployment** — `leftspin init --api … --app … --app-key sk_…`, then the same
-  `leftspin run` goes to the service. See [docs/HOSTED_QUICKSTART.md](docs/HOSTED_QUICKSTART.md) for
-  the five-minute path, the two keys, and every failure message.
+- **On an App Harness deployment** — `leftspin init --api … --app … --app-key sk_…`, store the app's
+  own provider key with `leftspin provider set openrouter` / `fal`, then `leftspin push`,
+  `leftspin run`, `leftspin runs tail` and `leftspin usage` all go to the service. See
+  [docs/HOSTED_QUICKSTART.md](docs/HOSTED_QUICKSTART.md) for the five-minute path, the two keys,
+  provider setup, usage, and every failure message.
 
 ```
 [tool] search {"query":"find me a flight to Lisbon"}
@@ -832,7 +834,7 @@ Not a limitation to discover later — the list is the design.
 
 ## Requirements and defaults
 
-- **Node 22.6+** to use the package (`node:sqlite`). Running the tests from source needs **22.18+**,
+- **Node 22.12+** to use the package (`node:sqlite`). Running the tests from source needs **22.18+**,
   where TypeScript type stripping is on by default (or pass `--experimental-strip-types`). There is no
   build step in the dev loop, which is why `node --test` reads the `.ts` sources directly. Node 22 prints
   one `ExperimentalWarning` for `node:sqlite`; Node 24+ ships it stable.
@@ -875,7 +877,7 @@ git clone https://github.com/odtboun/app-sdk && cd app-sdk
 npm install
 npm test                                   # node --test, no build step
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
-npm run build && npm pack --dry-run        # under 200 kB tarball, MIT
+npm run build && npm pack --dry-run        # ~334 kB tarball (dist + src + docs), MIT
 ```
 
 `ARCHITECTURE.md` explains the write ordering, the crash windows and why the idempotency key is derived

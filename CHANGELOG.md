@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.0 — hosted provider setup, usage, and public-release readiness
+
+**Added**
+
+- `leftspin provider set <provider>`: stores an app-level provider key on the deployment
+  (`openrouter` → `llm_api_key`, `fal` → `fal_api_key`, any `<name>` → `<name>_api_key`) via
+  `PUT /v1/admin/apps/{id}/secrets/{name}`. The key is read from the conventional env var
+  (`OPENROUTER_API_KEY`, `FAL_KEY`, `<NAME>_API_KEY`, `LEFTSPIN_PROVIDER_KEY`) or piped stdin and
+  never echoed. `leftspin provider list` shows names and versions only.
+- `leftspin usage [--window day|week|month] [--user <external-id>] [--json]`: mints a session with
+  the publishable key and prints the app's plan, caps, spend, storage and the selected user's
+  usage (`GET /v1/usage`).
+- `app_disabled` error code: a suspended app's 403 is surfaced as a non-retryable `HarnessError`,
+  not mistaken for a wrong key.
+- `test/hosted.test.ts`: behavioural tests for hosted validation, secret put/list, usage, and the
+  new CLI commands against a local stub server.
+
+**Fixed**
+
+- `leftspin push` now reads `leftspin/hosted.json` for the API/app and accepts `LEFTSPIN_APP_KEY`
+  (or `--app-key`), so the documented `init --api` → `push` flow works without repeating flags.
+- `docs/HOSTED_QUICKSTART.md` reflects the real CLI: provider keys before the first run, hosted
+  `push`, `usage`, and the actual failure messages.
+- Release hygiene: tarball ceiling is 400 kB for the 118-file (dist + src + docs) package;
+  `package.json` and lockfile both 0.6.0 (`engines.node >=22.12`, author set); docs no longer reference
+  paths absent from this repo.
+
 ## 0.5.0 — hosted adoption
 
 The SDK could run a loop in your process and could talk to a deployment, but the two did not meet: the

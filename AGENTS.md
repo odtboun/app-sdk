@@ -2,8 +2,8 @@
 
 The **App SDK** (`leftspin-sdk`, bin `leftspin`) is a library, not a program: it is imported into
 someone's backend. That single fact decides most of the rules below, and the other one is that
-`app-harness` now names the hosted service — never this package. The normative glossary lives at
-`app-harness/docs/NAMING.md`; if this file and that one disagree, the glossary wins.
+`app-harness` now names the hosted service — never this package. The normative glossary lives in the App Harness
+repository (`docs/NAMING.md`); if this file and that one disagree, the glossary wins.
 
 ## Hard rules
 
@@ -25,7 +25,8 @@ someone's backend. That single fact decides most of the rules below, and the oth
 6. **Every behaviour ships with the test that would have caught its absence**, and for anything real
    that test is behavioural — effect counts, hashes, event counts — not a response code.
 7. **Do not weaken the honesty sections.** `README.md → "What this cannot do"` and `ARCHITECTURE.md §10`
-   (deviations from `docs/SDK_PLAN.md`) are part of the product, not decoration.
+   (deviations from the SDK design plan kept in the App Harness repository) are part of the product,
+   not decoration.
 
 ## Run it
 
@@ -113,7 +114,7 @@ docs/DEPLOY.md            host rules: long-lived process, writable disk, and the
 
 ## Node and tooling notes
 
-- **Node 22.6+** is required to use the package (`node:sqlite`); **22.18+** to run the tests from
+- **Node 22.12+** is required to use the package (`node:sqlite`, CommonJS `require(esm)`); **22.18+** to run the tests from
   source, where TypeScript type stripping is on by default. Relative imports carry the `.ts` extension;
   `tsc` rewrites them to `.js` in `dist/`.
 - `erasableSyntaxOnly` is on: **no enums, no namespaces, no parameter properties.** It keeps the

@@ -1,7 +1,7 @@
 # Model bindings: one executor, any model, any modality
 
 Normative. Both sides implement this: `leftspin-sdk` (TypeScript) and the App Harness
-(`app-harness`, `crates/harness/src/providers/binding.rs`). Shapes here are the contract;
+(`app-harness`, its `crates/harness/src/providers/binding.rs` implementation). Shapes here are the contract;
 `docs/MEDIA.md` still owns the attachment, tail and cost rules and this document does not repeat them.
 
 ---
@@ -232,7 +232,7 @@ Recorded where §1–§8 left a choice to the implementation. Nothing above chan
 11. **Availability.** `summarizeBindings` reports `available: false` with a `reason` when the binding's
     `auth.env` is unset: the local form of §5's `GET /v1/models`, so `leftspin describe` can always answer
     "what can this deployment do" without trying a call.
-12. **One known divergence, on the App Harness's side.** `crates/harness/src/providers/binding.rs` spells the
+12. **One known divergence, on the App Harness's side.** Its `providers/binding.rs` spells the
     same row with flat `auth_header` / `auth_env` / `auth_scheme` and `price_micros`, and sends
     `duration_sec` as a number. §2's nested `auth` and `price_micros_per_unit` are the normative shape and
     what this side implements; the App Harness should move to it rather than the SDK adopting the flat

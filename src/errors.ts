@@ -23,6 +23,8 @@ export type ErrorCode =
   | "aborted"
   | "store_error"
   | "config_invalid"
+  /** The deployment disabled this app; do not retry, ask the operator. */
+  | "app_disabled"
   /** The answer did not satisfy `contract`, even after the one repair. */
   | "contract_invalid";
 

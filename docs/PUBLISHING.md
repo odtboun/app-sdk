@@ -1,7 +1,8 @@
 # Publishing `leftspin-sdk`
 
-The repo is private and every check below is already automated; publishing is a deliberate
-act, not a release train. This is the whole checklist — about ten minutes.
+Every check below is already automated; publishing is a deliberate act, not a release train.
+This is the whole checklist — about ten minutes. The repository becomes public in the same
+release window as the first npm publish.
 
 ## 1. The name is still free
 
@@ -16,7 +17,7 @@ If it now exists, stop and pick a name — do not publish under a name you do no
 `package.json` version is what the registry keeps forever; a version cannot be unpublished
 after 72 hours. For the first public release:
 
-- `0.4.0` is the current version; the API is honest about being pre-1.0. Breaking changes are
+- `0.6.0` is the current (first public) version; the API is honest about being pre-1.0. Breaking changes are
   allowed in `0.x` and are listed in `CHANGELOG.md`.
 - **A release that changes what the journal stores bumps `SCHEMA_VERSION` in
   `src/store/sqlite.ts`, adds an entry to `MIGRATIONS`, and says so in the changelog.** A release
@@ -34,11 +35,10 @@ after 72 hours. For the first public release:
 npm pack --dry-run
 ```
 
-Expect ~73 files and under 200 kB. The `files` field in `package.json` decides this: `dist/`
-(compiled ESM plus `.d.ts`), `README.md`, `LICENSE` and `package.json`. `src/` is **not** shipped —
-consumers never run the TypeScript, they import the build — and neither are `test/`, `examples/`
-or `docs/`. A source map pointing at a file the package does not ship is dead weight; that is the
-only reason the size ever grew.
+Expect ~118 files and ~334 kB (the CI ceiling is 400 kB). The `files` field in `package.json`
+decides this: `dist/` (compiled ESM plus `.d.ts`), `src/` (so source maps resolve and the TypeScript
+is readable), `docs/`, `README.md`, `LICENSE` and `package.json`. `test/` and `examples/` are not
+shipped.
 
 ```bash
 npm pack                 # writes leftspin-sdk-<version>.tgz
@@ -49,7 +49,7 @@ tar -tzf leftspin-sdk-<version>.tgz | head -20
 
 ```bash
 npm run typecheck        # strict, noUncheckedIndexedAccess, erasableSyntaxOnly
-npm test                 # 268 tests, ~5s, no network, no live provider
+npm test                 # 276 tests, ~7s, no network, no live provider
 npm run build            # dist/, for consumers who prefer compiled output
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
 node examples/crash-resume/demo.ts crash && node examples/crash-resume/demo.ts resume
@@ -72,7 +72,8 @@ this. The rule is in `AGENTS.md`; keep it.
 - `LICENSE` is MIT, 2026, and `package.json` says `"license": "MIT"`.
 - `repository`, `homepage`, `bugs` point at the public repo — update them in the same commit
   that flips the repo from private to public, or the registry links 404.
-- `engines.node` is `>=22.6`, because the journal needs `node:sqlite`. (The `>=22.18` floor only
+- `engines.node` is `>=22.12`, because the journal needs `node:sqlite` and CommonJS consumers need
+  `require(esm)`. (The `>=22.18` floor only
   applies to the repo's own `.ts` sources — a published install never runs them.) Do not relax it
   to make an install work on an older Node.
 
@@ -110,14 +111,14 @@ ANTHROPIC_API_KEY=… npx leftspin run "hello"
   should point at it. `app-harness` is not ours to publish either: it now names the hosted
   service, the App Harness.
 
-## 0.5.0 — recorded pack output
+## 0.6.0 — recorded pack output
 
 ```
 $ npm run build && npm pack --dry-run --json
 name:    leftspin-sdk
-version: 0.5.0
-tarball: leftspin-sdk-0.5.0.tgz
-size:    325608 bytes
+version: 0.6.0
+tarball: leftspin-sdk-0.6.0.tgz
+size:    334516 bytes
 files:   118
 top level: LICENSE, README.md, dist, docs, package.json, src
 ```

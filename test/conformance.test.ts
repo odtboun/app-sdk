@@ -9,7 +9,8 @@ import { buildCachePlan } from "../src/context/packager.ts";
  * The cross-implementation pin.
  *
  * The same app context is packed twice: here in TypeScript, and in the App Harness
- * by `crates/harness/src/prompt.rs`. The contract in `SDK_HARNESS_CONTRACT.md` §6
+ * by the App Harness's `crates/harness/src/prompt.rs`. The contract in that repo's
+ * `SDK_HARNESS_CONTRACT.md` §6
  * says the bytes must be identical, because the prefix is what the provider caches:
  * a router that packs one byte differently pays full price for every request.
  *

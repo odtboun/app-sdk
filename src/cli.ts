@@ -20,7 +20,16 @@ import { buildCachePlan } from "./context/packager.ts";
 import { HarnessError, isHarnessError } from "./errors.ts";
 import { bench, formatBenchReport } from "./eval/bench.ts";
 import { formatEvalReport, loadEvalCases, runEvals } from "./eval/runner.ts";
-import { hostedHarness, readHostedConfig, tailRun, validateHosted, writeHostedConfig } from "./hosted.ts";
+import {
+  hostedHarness,
+  hostedUsage,
+  listAppSecrets,
+  putAppSecret,
+  readHostedConfig,
+  tailRun,
+  validateHosted,
+  writeHostedConfig,
+} from "./hosted.ts";
 import { createHarness, type AppHarness } from "./loop/harness.ts";
 import type { Harness } from "./types.ts";
 import { MIME_ALLOWLIST, imageSize, mimeFromExtension, mimeFromMagic, mp4DurationMs } from "./media/attachments.ts";
@@ -72,6 +81,9 @@ Commands
   bench                   prefix-cache benchmark: harness layout vs naive
   push                    upload this app context to the App Harness (leftspin push --app <id>)
   runs tail <id>          follow a run on a deployment (needs --app and the app key)
+  provider set <provider> store an app provider key: openrouter, fal, or <name>
+  provider list           list stored provider key names and versions
+  usage                   current user + app usage (--window day|week|month)
   pending                 media jobs submitted and not finished (the first question after a crash)
   describe                print the app context and its hashes
   config                  print the resolved provider, model and paths
@@ -108,6 +120,7 @@ Options
   --app-key <sk_…>        app secret for the control plane: init/runs tail (LEFTSPIN_APP_KEY)
   --publishable-key <pk_…>  app publishable key, needed to create a run (LEFTSPIN_PUBLISHABLE_KEY)
   --dry-run               print what push would upload, send nothing
+  --window <day|week|month>   usage: reporting window (default month)
   --iterations <n>        bench: requests per layout (default 20)
   --live                  bench: use the real provider instead of the mock
   --json                  machine-readable output where it makes sense
@@ -117,8 +130,10 @@ Environment
   OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL
   ANTHROPIC_API_KEY / ANTHROPIC_MODEL
   LEFTSPIN_PROVIDER / LEFTSPIN_MODEL / LEFTSPIN_API_KEY
-  LEFTSPIN_API / LEFTSPIN_SECRET_KEY  (push)
+  LEFTSPIN_API / LEFTSPIN_SECRET_KEY / LEFTSPIN_APP_KEY  (push, provider, runs tail)
   LEFTSPIN_APP / LEFTSPIN_APP_KEY / LEFTSPIN_PUBLISHABLE_KEY  (init, run, runs tail)
+  OPENROUTER_API_KEY / FAL_KEY / <PROVIDER>_API_KEY / LEFTSPIN_PROVIDER_KEY  (provider set)
+  If no env key is set, \`provider set\` reads the key from stdin (piped); it is never echoed.
   LEFTSPIN_USER  (run --hosted: the external user id, default cli:local)
   FAL_KEY / FAL_IMAGE_MODEL / FAL_VIDEO_MODEL / FAL_TTS_MODEL / FAL_STT_MODEL  (--media fal)
   FAL_VIDEO_UNDERSTANDING_MODEL  (--media fal; default fal-ai/video-understanding)
@@ -137,6 +152,13 @@ Examples
   leftspin call stt --audio ./note.wav
   leftspin eval && leftspin bench
   leftspin push --app app_... --secret-key sk_...   (needs the App Harness; --dry-run sends nothing)
+  leftspin init --api https://api.example.com --app <id> --app-key sk_... --publishable-key pk_...
+  OPENROUTER_API_KEY=sk-or-... leftspin provider set openrouter
+  FAL_KEY=...</fal-key> leftspin provider set fal       # one Fal key covers media and the Fal text relay
+  echo "$GROQ_API_KEY" | leftspin provider set groq      # any OpenAI-compatible provider key
+  leftspin provider list
+  leftspin usage --window month
+  leftspin usage --user user-412 --json
 `;
 
 interface Args {
@@ -176,10 +198,11 @@ const FLAGS_WITH_VALUES = new Set([
   "api",
   "app",
   "secret-key",
-  // `init --api` / `runs tail`: the app key and the publishable key take values
-  // for the same reason the three above do.
+  // `init --api` / `runs tail` / `provider` / `usage`: these take values for the
+  // same reason the three above do.
   "app-key",
   "publishable-key",
+  "window",
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -1070,9 +1093,16 @@ async function cmdPush(args: Args): Promise<number> {
   const context = await loadAppContext(resolved.contextDir);
   const plan = buildCachePlan(context, { input: "" }, { maxUserBlockChars: 4000 });
 
-  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? "http://localhost:8080").replace(/\/+$/, "");
-  const app = flag(args, "app");
-  const secret = flag(args, "secret-key") ?? env("LEFTSPIN_SECRET_KEY");
+  // A hosted context (`leftspin init --api`) carries the address and app id; the push key
+  // is `LEFTSPIN_APP_KEY` (or `LEFTSPIN_SECRET_KEY`). Flags override both.
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? hosted?.api ?? "http://localhost:8080").replace(/\/+$/, "");
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP") ?? hosted?.app;
+  const secret =
+    flag(args, "secret-key") ??
+    env("LEFTSPIN_SECRET_KEY") ??
+    flag(args, "app-key") ??
+    env("LEFTSPIN_APP_KEY");
   const dryRun = args.flags.has("dry-run");
 
   // The runtime takes normalised JSON, not YAML: it has no YAML parser by design,
@@ -1103,10 +1133,16 @@ async function cmdPush(args: Args): Promise<number> {
   }
 
   if (app === undefined) {
-    throw new HarnessError("config_invalid", "push needs --app <app-id> (or LEFTSPIN_APP)");
+    throw new HarnessError(
+      "config_invalid",
+      "push needs --app <app-id> (or LEFTSPIN_APP, or a leftspin/hosted.json from `leftspin init --api`).",
+    );
   }
   if (secret === undefined) {
-    throw new HarnessError("config_invalid", "push needs --secret-key sk_… (or LEFTSPIN_SECRET_KEY)");
+    throw new HarnessError(
+      "config_invalid",
+      "push needs --secret-key sk_… (or LEFTSPIN_APP_KEY / LEFTSPIN_SECRET_KEY).",
+    );
   }
 
   const res = await fetch(`${api}/v1/admin/apps/${app}/context`, {
@@ -1272,6 +1308,10 @@ async function main(argv: string[]): Promise<number> {
         return await cmdPush(args);
       case "runs":
         return await cmdRuns(args);
+      case "provider":
+        return await cmdProvider(args);
+      case "usage":
+        return await cmdUsage(args);
       case "pending":
         return await cmdPending(args);
       case "describe":
@@ -1326,6 +1366,218 @@ async function runHosted(args: Args, hosted: { api: string; app: string; publish
     ].join("\n"),
   );
   return result.status === "ok" ? 0 : 1;
+}
+
+/** Map a provider name to the `app_secrets` name the engine reads for it. */
+function providerSecretName(provider: string): string {
+  const key = provider.trim().toLowerCase();
+  if (key === "") {
+    throw new HarnessError("config_invalid", "provider set needs a provider: openrouter, fal, or <name>.");
+  }
+  if (key === "openrouter" || key === "text" || key === "llm") return "llm_api_key";
+  if (key === "fal") return "fal_api_key";
+  return key.endsWith("_api_key") ? key : `${key}_api_key`;
+}
+
+/** Conventional env vars for a provider key, then the generic fallback. */
+function providerKeyFromEnv(provider: string): string | undefined {
+  const key = provider.trim().toLowerCase();
+  const candidates: string[] = [];
+  if (key === "openrouter" || key === "text" || key === "llm") candidates.push("OPENROUTER_API_KEY");
+  else if (key === "fal") candidates.push("FAL_KEY");
+  else candidates.push(`${key.replace(/[^a-z0-9]+/g, "_").toUpperCase()}_API_KEY`);
+  candidates.push("LEFTSPIN_PROVIDER_KEY");
+  for (const name of candidates) {
+    const value = env(name);
+    if (value !== undefined && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+}
+
+async function readStdinValue(): Promise<string | undefined> {
+  if (process.stdin.isTTY) return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+  }
+  const value = Buffer.concat(chunks).toString("utf8").trim();
+  return value === "" ? undefined : value;
+}
+
+/** Resolve API + app (+ app key) from flags, env, then leftspin/hosted.json. */
+async function hostedTarget(
+  args: Args,
+  need: { app: boolean; appKey: boolean },
+): Promise<{ api: string; app?: string; appKey?: string }> {
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? hosted?.api ?? "http://localhost:8080").replace(/\/+$/, "");
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP") ?? hosted?.app;
+  const appKey =
+    flag(args, "app-key") ??
+    env("LEFTSPIN_APP_KEY") ??
+    flag(args, "secret-key") ??
+    env("LEFTSPIN_SECRET_KEY");
+  if (need.app && app === undefined) {
+    throw new HarnessError(
+      "config_invalid",
+      "needs --app <id> (or LEFTSPIN_APP, or a leftspin/hosted.json from `leftspin init --api`).",
+    );
+  }
+  if (need.appKey && appKey === undefined) {
+    throw new HarnessError(
+      "config_invalid",
+      "needs --app-key sk_… (or LEFTSPIN_APP_KEY). The publishable key cannot manage provider keys.",
+    );
+  }
+  return { api, ...(app === undefined ? {} : { app }), ...(appKey === undefined ? {} : { appKey }) };
+}
+
+/**
+ * `provider set <provider>` — store the app's own provider key on the deployment
+ * (`llm_api_key` for openrouter, `fal_api_key` for fal, `<name>_api_key` otherwise).
+ * The value comes from the conventional env var or stdin and is never echoed.
+ */
+async function cmdProvider(args: Args): Promise<number> {
+  const sub = args.positional[0];
+  if (sub !== "set" && sub !== "list") {
+    throw new Error("usage: leftspin provider set <provider> | leftspin provider list");
+  }
+  const target = await hostedTarget(args, { app: true, appKey: true });
+  const api = target.api;
+  const app = target.app as string;
+  const appKey = target.appKey as string;
+  const jsonOut = args.flags.has("json");
+
+  if (sub === "list") {
+    const secrets = await listAppSecrets({ api, app, appKey });
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify({ app, secrets }, null, 2)}\n`);
+      return 0;
+    }
+    if (secrets.length === 0) {
+      process.stdout.write(`no provider keys stored for app ${app} on ${api}\n`);
+      process.stdout.write(`next: leftspin provider set openrouter   (or: provider set fal)\n`);
+      return 0;
+    }
+    process.stdout.write(`provider keys for app ${app} on ${api}\n`);
+    for (const secret of secrets) {
+      process.stdout.write(
+        `  ${secret.name.padEnd(20)} v${String(secret.key_version)}  ${secret.updated_at}${secret.legacy === true ? "  (legacy)" : ""}\n`,
+      );
+    }
+    return 0;
+  }
+
+  const provider = args.positional[1];
+  if (provider === undefined) {
+    throw new HarnessError(
+      "config_invalid",
+      "usage: leftspin provider set <openrouter|fal|<name>>  (key from env or piped stdin)",
+    );
+  }
+  const name = providerSecretName(provider);
+  let value = providerKeyFromEnv(provider);
+  if (value === undefined) value = await readStdinValue();
+  if (value === undefined) {
+    const key = provider.trim().toLowerCase();
+    const hint =
+      key === "fal"
+        ? "FAL_KEY (the `key_id:key_secret` string)"
+        : key === "openrouter" || key === "text" || key === "llm"
+          ? "OPENROUTER_API_KEY"
+          : `${key.replace(/[^a-z0-9]+/g, "_").toUpperCase()}_API_KEY or LEFTSPIN_PROVIDER_KEY`;
+    throw new HarnessError(
+      "config_invalid",
+      `provider set needs the key: set ${hint}, or pipe it: echo "$KEY" | leftspin provider set ${provider}`,
+    );
+  }
+  const result = await putAppSecret({ api, app, appKey, name, value });
+  if (jsonOut) {
+    process.stdout.write(`${JSON.stringify({ app, name: result.name, key_version: result.key_version }, null, 2)}\n`);
+    return 0;
+  }
+  process.stdout.write(`stored   ${result.name} for app ${app} · key version ${String(result.key_version)}\n`);
+  if (result.name === "llm_api_key") {
+    process.stdout.write(`next     the app can call text now (leftspin run \"…\", or POST /v1/chat/completions)\n`);
+  } else if (result.name === "fal_api_key") {
+    process.stdout.write(
+      `next     media works with this key; for text through Fal set app config {"llm":{"provider":"fal"}}\n`,
+    );
+  } else {
+    process.stdout.write(`next     the app reads the secret named ${result.name}\n`);
+  }
+  return 0;
+}
+
+function usd(micros: number): string {
+  const value = Number.isFinite(micros) ? micros / 1_000_000 : 0;
+  return `$${value.toFixed(6)}`;
+}
+
+function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit] as string}`;
+}
+
+/** `usage` — the app's plan/caps/spend plus the selected end user's usage window. */
+async function cmdUsage(args: Args): Promise<number> {
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? hosted?.api ?? "http://localhost:8080").replace(/\/+$/, "");
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP") ?? hosted?.app;
+  const publishableKey =
+    flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY") ?? hosted?.publishable_key;
+  if (publishableKey === undefined || publishableKey === "") {
+    throw new HarnessError(
+      "config_invalid",
+      "usage needs a publishable key — pass --publishable-key pk_…, set LEFTSPIN_PUBLISHABLE_KEY, or re-run `leftspin init --api` with it.",
+    );
+  }
+  const externalUserId = flag(args, "user") ?? env("LEFTSPIN_USER") ?? "cli:local";
+  const windowName = (flag(args, "window") ?? "month").trim().toLowerCase();
+  const report = await hostedUsage({ api, publishableKey, externalUserId, window: windowName });
+  if (args.flags.has("json")) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 0;
+  }
+  const plan = typeof report.app.plan === "string" ? report.app.plan : JSON.stringify(report.app.plan);
+  const lines: string[] = [
+    `app        ${app ?? "(app)"} · plan ${plan} · window ${report.window}`,
+  ];
+  lines.push(
+    `spend      ${usd(report.app.spend_micros)} this ${report.window} · ${String(report.app.runs_this_month)} run(s) this month`,
+  );
+  const storageLimit = report.app.storage_limit_bytes;
+  lines.push(
+    `storage    ${fmtBytes(report.app.storage_bytes)}${storageLimit > 0 ? ` / ${fmtBytes(storageLimit)}` : ""}`,
+  );
+  lines.push(
+    `user       ${externalUserId} · ${usd(report.user.cost_micros)} this ${report.window} · protected users ${String(report.app.protected_users)}`,
+  );
+  for (const row of report.user.by_unit ?? []) {
+    lines.push(
+      `  by unit  ${row.kind.padEnd(10)} ${row.unit.padEnd(7)} qty ${String(row.quantity)} · ${String(row.events)} event(s) · ${usd(row.cost_micros)}`,
+    );
+  }
+  if ((report.user.by_unit ?? []).length === 0) {
+    for (const row of report.user.by_kind ?? []) {
+      lines.push(
+        `  by kind  ${row.kind.padEnd(10)} qty ${String(row.quantity)} · ${String(row.events)} event(s) · ${usd(row.cost_micros)}`,
+      );
+    }
+  }
+  const limits = Object.entries(report.app.limits ?? {})
+    .filter(([, value]) => typeof value === "number" || typeof value === "string" || typeof value === "boolean")
+    .map(([key, value]) => `${key}=${String(value)}`);
+  if (limits.length > 0) lines.push(`limits     ${limits.join(" · ")}`);
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
 }
 
 /** `runs tail <id>`: the control plane's paged event log, until the run is terminal. */

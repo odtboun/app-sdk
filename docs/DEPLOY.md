@@ -45,7 +45,7 @@ the App SDK is safe there.
 
 ## 2. Node version
 
-- `>= 22.6` for the package (`node:sqlite`).
+- `>= 22.12` for the package (`node:sqlite` + `require(esm)`).
 - `>= 22.18` if your handlers or context stay in `.ts` at runtime (type stripping is on by
   default there). Below that, compile with `tsc`/`esbuild` first — the example server uses
   `.mjs` for exactly this reason.
@@ -122,4 +122,4 @@ const harness = await createHarness({
 - [ ] The bound is set: `maxCostUsd` per run and your own per-user quota, so one user cannot spend the month.
 - [ ] The app sends `x-user-id` from a verified session, not from a text field.
 - [ ] One replica, not two.
-- [ ] `npm i leftspin-sdk` resolves — it is unpublished today, so install from git or a tarball until it is.
+- [ ] `npm i leftspin-sdk` resolves (the package is ready to publish; see `docs/PUBLISHING.md`).
