@@ -13,12 +13,12 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "24"
-          cache: npm
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - name: tag matches package version
         if: github.event_name == 'release'
         run: test "v$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME}"
@@ -26,4 +26,4 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: npm publish --access public --provenance
+      - run: npm publish --access public
