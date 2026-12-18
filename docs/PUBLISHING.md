@@ -117,7 +117,7 @@ $ npm run build && npm pack --dry-run --json
 name:    leftspin-sdk
 version: 0.6.0
 tarball: leftspin-sdk-0.6.0.tgz
-size:    559266 bytes
+size:    559267 bytes
 files:   122
 top level: LICENSE, README.md, dist, docs, package.json, src
 ```

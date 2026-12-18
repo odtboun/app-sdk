@@ -1,11 +1,11 @@
 # Hosted quickstart — from install to a run on a deployment
 
-Five minutes. You need an App Harness deployment (for example **Leftspin Cloud**, `https://api.leftspin.ai`)
+Five minutes. You need an App Harness deployment (for example **Leftspin Cloud**, `https://api.leftspinai.com`)
 and an app on it; the operator gives you four things:
 
 | What | Looks like | Where it goes |
 |---|---|---|
-| the deployment URL | `https://api.leftspin.ai` | `hosted.json` |
+| the deployment URL | `https://api.leftspinai.com` | `hosted.json` |
 | the app id | `479f0499-8632-4fd1-b5ae-184aa39847d2` | `hosted.json` |
 | the **publishable** key | `pk_live_…` | `hosted.json` — it ships in the app binary, so a file is fine |
 | the **secret** key | `sk_live_…` | **never** in a file: `LEFTSPIN_APP_KEY` in your shell |
@@ -28,7 +28,7 @@ Node 22.12+ (CommonJS `require()` needs 22.12; ESM `import` works on 22.6+). No 
 ```bash
 export LEFTSPIN_APP_KEY=sk_live_…          # this shell only; add it to your .env, not to git
 
-leftspin init --api https://api.leftspin.ai \
+leftspin init --api https://api.leftspinai.com \
   --app 479f0499-8632-4fd1-b5ae-184aa39847d2 \
   --app-key "$LEFTSPIN_APP_KEY" \
   --publishable-key pk_live_…
@@ -40,7 +40,7 @@ leftspin init --api https://api.leftspin.ai \
 ```json
 // leftspin/hosted.json — the address, never the credential
 {
-  "api": "https://api.leftspin.ai",
+  "api": "https://api.leftspinai.com",
   "app": "479f0499-8632-4fd1-b5ae-184aa39847d2",
   "publishable_key": "pk_live_…"
 }
@@ -72,7 +72,7 @@ leftspin provider list
 ```
 
 ```text
-provider keys for app 479f0499-8632-4fd1-b5ae-184aa39847d2 on https://api.leftspin.ai
+provider keys for app 479f0499-8632-4fd1-b5ae-184aa39847d2 on https://api.leftspinai.com
   fal_api_key           v1  2026-12-18T09:00:00+00:00
   llm_api_key           v1  2026-12-18T09:00:00+00:00
 ```
@@ -107,7 +107,7 @@ leftspin run "find me a flight to Lisbon"
 
 ```text
 run 9c17aab9-19ac-47cd-ab4e-d5910908c392 · ok · $0.000137
-  on https://api.leftspin.ai, app 479f0499-8632-4fd1-b5ae-184aa39847d2
+  on https://api.leftspinai.com, app 479f0499-8632-4fd1-b5ae-184aa39847d2
   tail: leftspin runs tail 9c17aab9-19ac-47cd-ab4e-d5910908c392 --app 479f0499-8632-4fd1-b5ae-184aa39847d2
 ```
 
@@ -165,11 +165,11 @@ number as a verdict.
 
 | Mistake | What you get |
 |---|---|
-| wrong URL, or nothing listening | `api_unreachable: cannot reach https://api.leftspin.ai (ECONNREFUSED). Is the App Harness running, and is the URL right?` |
-| wrong or revoked secret key | `app_key_mismatch: https://api.leftspin.ai rejected the app key (403). Use the sk_ key from the app's claim.` |
-| app disabled by the operator | `app_disabled: app 479f… is disabled on https://api.leftspin.ai. Ask the operator to re-enable it; keys and data are untouched.` |
-| app id from another deployment | `app_not_found: app 479f… is not on https://api.leftspin.ai (404). Check the id with the operator.` |
-| no provider key stored | `422 model_unsupported` naming `PUT https://api.leftspin.ai/v1/admin/apps/<id>/secrets/llm_api_key` (or `fal_api_key`) |
+| wrong URL, or nothing listening | `api_unreachable: cannot reach https://api.leftspinai.com (ECONNREFUSED). Is the App Harness running, and is the URL right?` |
+| wrong or revoked secret key | `app_key_mismatch: https://api.leftspinai.com rejected the app key (403). Use the sk_ key from the app's claim.` |
+| app disabled by the operator | `app_disabled: app 479f… is disabled on https://api.leftspinai.com. Ask the operator to re-enable it; keys and data are untouched.` |
+| app id from another deployment | `app_not_found: app 479f… is not on https://api.leftspinai.com (404). Check the id with the operator.` |
+| no provider key stored | `422 model_unsupported` naming `PUT https://api.leftspinai.com/v1/admin/apps/<id>/secrets/llm_api_key` (or `fal_api_key`) |
 | `run` with no publishable key | `run needs a publishable key — pass --publishable-key pk_…, set LEFTSPIN_PUBLISHABLE_KEY, or re-run \`leftspin init\` with it. The secret key cannot create a run as a user.` |
 | `runs tail` / `provider` / `push` with only the publishable key | `needs --app-key sk_… (or LEFTSPIN_APP_KEY). The publishable key cannot read the control plane.` |
 | local `run` with no context | `app_context_invalid: cannot read leftspin/app.md: ENOENT … Run \`leftspin init\` to scaffold it.` |
