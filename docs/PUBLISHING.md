@@ -17,7 +17,7 @@ If it now exists, stop and pick a name — do not publish under a name you do no
 `package.json` version is what the registry keeps forever; a version cannot be unpublished
 after 72 hours. For the first public release:
 
-- `0.6.0` is the current (first public) version; the API is honest about being pre-1.0. Breaking changes are
+- `0.7.0` is the current (first public) version; the API is honest about being pre-1.0. Breaking changes are
   allowed in `0.x` and are listed in `CHANGELOG.md`.
 - **A release that changes what the journal stores bumps `SCHEMA_VERSION` in
   `src/store/sqlite.ts`, adds an entry to `MIGRATIONS`, and says so in the changelog.** A release
@@ -35,7 +35,7 @@ after 72 hours. For the first public release:
 npm pack --dry-run
 ```
 
-Expect ~122 files and ~559 kB (the CI ceiling is 700 kB). The `files` field in `package.json`
+Expect ~123 files and ~578 kB (the CI ceiling is 700 kB). The `files` field in `package.json`
 decides this: `dist/` (compiled ESM plus `.d.ts`), `src/` (so source maps resolve and the TypeScript
 is readable), `docs/` (including the README cover and loop diagram), `README.md`, `LICENSE` and
 `package.json`. `test/` and `examples/` are not shipped.
@@ -49,7 +49,7 @@ tar -tzf leftspin-sdk-<version>.tgz | head -20
 
 ```bash
 npm run typecheck        # strict, noUncheckedIndexedAccess, erasableSyntaxOnly
-npm test                 # 278 tests, ~7s, no network, no live provider
+npm test                 # 292 tests, ~7s, no network, no live provider
 npm run build            # dist/, for consumers who prefer compiled output
 node examples/booking/run.ts "find flights from Istanbul to Lisbon"
 node examples/crash-resume/demo.ts crash && node examples/crash-resume/demo.ts resume

@@ -14,6 +14,21 @@
   run whose `run()` ended with status `waiting`.
 - `RemoteHarness.wait(runId)` — poll while a run is `queued`/`running`; returns the deployment status
   (`completed`, `failed`, `canceled`, or `waiting` on a gate).
+- Hosted agent / tool calling (`workflow: "agent"`):
+  - `RemoteHarness.agent(message, { maxRounds, maxToolCalls, signal, onEvent, idempotencyKey })`
+    creates and awaits a bounded model ↔ tool loop; `tool.call` / `tool.completed` / `tool.failed`
+    events and the `run.output.{text, tool_calls}` trace are exposed on the result.
+  - `submitToolResult(runId, callId, result)` and `submitToolError(runId, callId, message)` answer
+    client-executed tools parked in `waiting` (`POST /v1/runs/{id}/tools/{call_id}/result`), with
+    `duplicate` surfaced on repeat submissions; `getToolCalls(runId)` returns the journal rows.
+  - Tool declarations accept and preserve the hosted fields (`executor`, `endpoint`, `secret`,
+    `timeout_ms`, `max_result_bytes`, `approval`, `cost_micros`) with strict fail-closed validation;
+    `leftspin push` includes them in `spec.tools`, while the prompt prefix hash still covers only
+    name/description/schema. The local loop ignores them and still requires handlers.
+  - `leftspin agent "<message>" [--max-rounds] [--max-tool-calls]` — hosted agent CLI path.
+  - `docs/AGENT_TOOL_CALLS.md`: declarations, HTTP endpoint contract + HMAC signing, reconcile,
+    client tools, events, curl/TypeScript examples, limits and security; README comparison table and
+    `docs/HOSTED_QUICKSTART.md` updated.
 - Tests for the three against the fake deployment.
 
 ## 0.6.0 — hosted provider setup, usage, and public-release readiness

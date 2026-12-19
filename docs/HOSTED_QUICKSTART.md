@@ -47,7 +47,8 @@ leftspin init --api https://api.leftspinai.com \
 ```
 
 The remaining commands find the deployment address and app id there, and the key in
-`LEFTSPIN_APP_KEY`. Flags (`--api`, `--app`, `--app-key`) still override.
+`LEFTSPIN_APP_KEY`. Flags (`--api`, `--app`, `--app-key`) still override. `leftspin/hosted.json` is
+all the hosted-only commands need, including `leftspin agent` (below).
 
 ## 3. Store your provider key (BYOK)
 
@@ -114,6 +115,26 @@ run 9c17aab9-19ac-47cd-ab4e-d5910908c392 · ok · $0.000137
 That is a real run on the deployment: it has an id, it is journaled, and it outlives your terminal.
 A `run` in a directory with `hosted.json` goes to the deployment; `--local` forces the in-process loop
 instead, which is what you want when you are editing prompts offline.
+
+### Hosted agent with tools
+
+For a multi-step agent loop, declare tools with their hosted execution fields in
+`leftspin/tools/<name>.yaml` — `executor` (`http` or `client`), `endpoint`, `secret`,
+`timeout_ms`, `max_result_bytes`, `approval`, `cost_micros` — then `leftspin push` uploads them in
+`spec.tools` (the prompt prefix hash still covers only name/description/schema, so changing an
+endpoint does not invalidate the cache). Store an HMAC shared secret once with `leftspin provider set`
+or `PUT /v1/admin/apps/{id}/secrets/{name}`, and run:
+
+```bash
+leftspin agent "book me a flight to Lisbon" --max-rounds 6 --max-tool-calls 16
+```
+
+The CLI prints each `tool.call` / `tool.completed` / `tool.failed` event and the final text. Tool
+endpoints are HTTPS in production (loopback/private hosts are blocked), verify the
+`X-Leftspin-Signature` HMAC, and can be declared `reconcilable` for crash recovery. For tools that
+run inside the app (`executor: client`), the run parks in `waiting` and the TypeScript client answers
+with `submitToolResult` / `submitToolError`. The full declaration reference, endpoint contract,
+signing example, events and limits are in [`AGENT_TOOL_CALLS.md`](AGENT_TOOL_CALLS.md).
 
 ## 6. Watch it and read usage
 

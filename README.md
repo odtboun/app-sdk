@@ -87,7 +87,7 @@ step, in integer micro-dollars, and reported as a metrics line — the same numb
 | | **In your own service** | **Managed on Leftspin Cloud** |
 |---|---|---|
 | You write | your handler, ~90 lines — see `examples/server/` | nothing backend-shaped; the service is your backend |
-| Tools | yes — your handlers, the model calls them | chat + media; app tool calling is not hosted yet |
+| Tools | yes — your handlers, the model calls them | chat + media + hosted agent tool calling (`workflow: "agent"`): HTTP endpoints or client-executed tools — [docs/AGENT_TOOL_CALLS.md](docs/AGENT_TOOL_CALLS.md) |
 | Journal, durability, cost | local SQLite journal; isolation is your user id | durable runs across app-closes and deploys, per-user isolation, quotas, metering |
 | Best for | teams that want the loop inside an existing backend | teams that want the same loop as a hosted service with keys off the device |
 
@@ -793,10 +793,22 @@ carries the local loop and its `node:fs` / `node:crypto` imports and is for your
 
 Approval-gated runs: `run()` returns with `status === "waiting"` when a run parks on a gate.
 `getRun(runId)` returns the deployment's record (`run`, `steps`, `approvals`, `artifacts`,
-`side_effects`, `usage`); `approve(runId, approvalId, "approve" | "reject", note?)` releases it;
-`cancel(runId)` stops a run; `wait(runId)` polls until the status is no longer `queued`/`running`
-and returns `{ runId, status, output?, reason? }` (status is the deployment's own: `completed`,
-`failed`, `canceled`, or `waiting` — approve, then `wait()` again).
+`side_effects`, `usage`, `tool_calls`); `approve(runId, approvalId, "approve" | "reject", note?)`
+releases it; `cancel(runId)` stops a run; `wait(runId)` polls until the status is no longer
+`queued`/`running` and returns `{ runId, status, output?, reason? }` (status is the deployment's
+own: `completed`, `failed`, `canceled`, or `waiting` — approve, then `wait()` again).
+
+Hosted agent tool calling: `harness.agent(message, { maxRounds, maxToolCalls, onEvent })` creates a
+`workflow: "agent"` run on the deployment — a bounded, journaled model ↔ tool loop — and streams
+`tool.call` / `tool.completed` / `tool.failed` events. Tool declarations in `leftspin/tools/*.yaml`
+carry hosted fields (`executor: http | client`, `endpoint`, `secret`, `timeout_ms`,
+`max_result_bytes`, `approval`, `cost_micros`) that `leftspin push` uploads and the local loop
+ignores. Client-executed tools park the run with `status === "waiting"`; answer them with
+`submitToolResult(runId, callId, result)` or `submitToolError(runId, callId, message)`, then
+`wait(runId)`. `getToolCalls(runId)` returns the journal rows. The endpoint contract, HMAC
+signing, reconcile flow, limits and security rules are in
+[`docs/AGENT_TOOL_CALLS.md`](docs/AGENT_TOOL_CALLS.md). The CLI counterpart is
+`leftspin agent "<message>" --max-rounds 6 --max-tool-calls 16`.
 
 Wire contract: `POST /v1/session` → `POST /v1/runs` → SSE `GET /v1/runs/:id/events`, with the terminal
 status read from `GET /v1/runs/:id` (the resource is authoritative; inferring "did it finish" from
@@ -878,6 +890,7 @@ leftspin init [dir]           # scaffold leftspin/ (never overwrites a prompt)
 leftspin init --api <url> --app <id> --app-key sk_… --publishable-key pk_…
                               # same scaffold + leftspin/hosted.json, pointed at a deployment
 leftspin run "<input>"        # one run, streamed, then a metrics line (--local forces in-process)
+leftspin agent "<message>"    # hosted agent workflow: tool calls + text (--max-rounds, --max-tool-calls)
 leftspin dev                  # interactive loop
 leftspin eval [name…]         # golden cases, per-tag pass rate, p50/p95, cost/run
 leftspin call <capability>    # one model binding: text, or an artifact id and its cost
@@ -893,7 +906,8 @@ leftspin pending              # media jobs submitted and not finished
 ```
 
 Flags: `--dir`, `--provider`, `--model`, `--api-key`, `--base-url`, `--journal`, `--user`, `--playbook`,
-`--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--iterations`,
+`--image`, `--audio`, `--video`, `--media`, `--shape`, `--max-steps`, `--max-cost`, `--max-rounds`,
+`--max-tool-calls`, `--iterations`,
 `--live`, `--json`, `-q`; `call` adds `--binding`, `--param`, `--url`; `push` adds `--api`, `--app`,
 `--secret-key`, `--dry-run`; hosted commands add `--local`, `--app-key`, `--publishable-key`,
 `--window` (hosted commands default to `leftspin/hosted.json` + `LEFTSPIN_APP_KEY`). `leftspin help`

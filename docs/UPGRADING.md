@@ -103,7 +103,7 @@ Read `CHANGELOG.md` before upgrading and look for two words: **journal schema** 
 **packing** (see §4). Then, five minutes:
 
 ```bash
-npm test                                        # 278 tests, ~6s, no network
+npm test                                        # 292 tests, ~6s, no network
 node examples/crash-resume/demo.ts crash && node examples/crash-resume/demo.ts resume
 node examples/crash-resume/demo.ts report       # must print: charges 1
 ```
