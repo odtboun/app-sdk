@@ -156,7 +156,7 @@ export class RemoteHarness {
     }
 
     // The resource is the source of truth for the outcome.
-    const record = await this.getRun(created.runId, session, signal);
+    const record = await this.readRun(created.runId, session, signal);
     const status = mapStatus(record.status);
     const output = record.output ?? text;
     const metrics = metricsFrom(record, steps, shapeOf(input));
@@ -259,11 +259,82 @@ export class RemoteHarness {
     return { runId: created.run_id, ...(created.stream_url === undefined ? {} : { streamUrl: created.stream_url }) };
   }
 
-  private async getRun(
+  /**
+   * The deployment's run record: `{ run, steps, approvals, artifacts, side_effects, usage }`.
+   * `run()` reads its outcome from here; an app reads pending approvals from it.
+   */
+  async getRun(runId: string): Promise<Record<string, unknown>> {
+    const session = await this.signIn();
+    return this.runBody(runId, session, new AbortController().signal);
+  }
+
+  /**
+   * Release an approval gate on a run. A run that reaches a gate finishes `run()`
+   * with status `waiting`; the pending id lives in `getRun(runId).approvals`.
+   */
+  async approve(
     runId: string,
-    session: RemoteSession,
-    signal: AbortSignal,
-  ): Promise<{ status: string; output?: unknown; reason?: string; usage?: Record<string, number> }> {
+    approvalId: string,
+    decision: "approve" | "reject" = "approve",
+    note?: string,
+  ): Promise<void> {
+    const session = await this.signIn();
+    const response = await this.fetchImpl(`${this.options.baseUrl}/v1/runs/${runId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${session.token}` },
+      body: JSON.stringify({ approval_id: approvalId, decision, ...(note === undefined ? {} : { note }) }),
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `approve: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+  }
+
+  /** Cancel a run that is queued, running or waiting on an approval. */
+  async cancel(runId: string): Promise<void> {
+    const session = await this.signIn();
+    const response = await this.fetchImpl(`${this.options.baseUrl}/v1/runs/${runId}/cancel`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.token}` },
+    });
+    if (!response.ok) {
+      throw new HarnessError("provider_error", `cancel: HTTP ${String(response.status)} — ${await snippet(response)}`, {
+        status: response.status,
+      });
+    }
+  }
+
+  /**
+   * Poll the run resource until it stops moving. `status` is the deployment's own:
+   * `completed`, `failed`, `canceled`, or `waiting` (parked on an approval — call
+   * `approve()` then `wait()` again). While it is `queued` or `running` this polls
+   * every `intervalMs` until `timeoutMs`.
+   */
+  async wait(
+    runId: string,
+    opts: { intervalMs?: number; timeoutMs?: number } = {},
+  ): Promise<{ runId: string; status: string; output?: unknown; reason?: string }> {
+    const interval = opts.intervalMs ?? 500;
+    const deadline = Date.now() + (opts.timeoutMs ?? 120_000);
+    for (;;) {
+      const body = await this.getRun(runId);
+      const record = unwrapRun(body);
+      const status = typeof record.status === "string" ? record.status : "failed";
+      if (status !== "queued" && status !== "running") {
+        return {
+          runId,
+          status,
+          ...(typeof record.reason === "string" ? { reason: record.reason } : {}),
+          ...(record.output === undefined ? {} : { output: record.output }),
+        };
+      }
+      if (Date.now() >= deadline) return { runId, status };
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
+  }
+
+  private async runBody(runId: string, session: RemoteSession, signal: AbortSignal): Promise<Record<string, unknown>> {
     const response = await this.fetchImpl(`${this.options.baseUrl}/v1/runs/${runId}`, {
       headers: { authorization: `Bearer ${session.token}` },
       signal,
@@ -273,14 +344,19 @@ export class RemoteHarness {
         status: response.status,
       });
     }
-    const body = (await response.json()) as Record<string, unknown>;
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  /** The same record, trimmed to what a run's outcome needs. */
+  private async readRun(
+    runId: string,
+    session: RemoteSession,
+    signal: AbortSignal,
+  ): Promise<{ status: string; output?: unknown; reason?: string; usage?: Record<string, number> }> {
+    const body = await this.runBody(runId, session, signal);
     // The deployment answers `{ run, steps, artifacts, approvals, usage }`; a
     // flat body is accepted too, because that is what an older build returned.
-    const nested = body["run"];
-    const root =
-      nested !== undefined && typeof nested === "object" && nested !== null
-        ? (nested as Record<string, unknown>)
-        : body;
+    const root = unwrapRun(body);
     const record: { status: string; output?: unknown; reason?: string; usage?: Record<string, number> } = {
       status: typeof root["status"] === "string" ? root["status"] : "failed",
     };
@@ -293,6 +369,13 @@ export class RemoteHarness {
     }
     return record;
   }
+}
+
+function unwrapRun(body: Record<string, unknown>): Record<string, unknown> {
+  const nested = body["run"];
+  return nested !== undefined && typeof nested === "object" && nested !== null
+    ? (nested as Record<string, unknown>)
+    : body;
 }
 
 export async function createRemoteHarness(options: RemoteOptions): Promise<RemoteHarness> {

@@ -53,6 +53,18 @@ async function fakeRuntime(options: { sessionStatus?: number; events?: string[];
       return;
     }
 
+    if (url === "/v1/runs/run-1/approve" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (url === "/v1/runs/run-1/cancel" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     if (url === "/v1/runs/run-1/events") {
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const frame of frames) res.write(frame);
@@ -69,7 +81,8 @@ async function fakeRuntime(options: { sessionStatus?: number; events?: string[];
       };
       const usage = runPatch.usage ?? { tokens_in: 100, tokens_out: 5, cost_usd: 0.00001, ttft_ms: 120 };
       // The deployment wraps the row: `{ run, steps, artifacts, approvals, usage }`.
-      res.end(JSON.stringify(options.nested === true ? { run, usage, steps: [], artifacts: [] } : { ...run, usage }));
+      const approvals = [{ id: "ap-1", status: "pending", step: "publish", payload: {} }];
+      res.end(JSON.stringify(options.nested === true ? { run, usage, steps: [], artifacts: [], approvals } : { ...run, usage, approvals }));
       return;
     }
 
@@ -220,6 +233,35 @@ test("scout is local-only, and says so", async () => {
   try {
     const harness = new RemoteHarness({ baseUrl: fake.base, appKey: "pk", externalUserId: "u" });
     await assert.rejects(harness.scout(), /runs inside the local loop/);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("approve, cancel and getRun hit the documented routes with the session token", async () => {
+  const fake = await fakeRuntime({ nested: true });
+  try {
+    const harness = await createRemoteHarness({ baseUrl: fake.base, appKey: "pk_test", externalUserId: "u-1" });
+    const record = await harness.getRun("run-1");
+    assert.equal((record["run"] as { status: string }).status, "completed");
+    assert.equal((record["approvals"] as { id: string }[])[0]?.id, "ap-1");
+
+    await harness.approve("run-1", "ap-1", "approve", "ship it");
+    await harness.cancel("run-1");
+    assert.ok(fake.calls.includes("POST /v1/runs/run-1/approve"));
+    assert.ok(fake.calls.includes("POST /v1/runs/run-1/cancel"));
+  } finally {
+    await fake.close();
+  }
+});
+
+test("wait returns the deployment status and output", async () => {
+  const fake = await fakeRuntime({ nested: true });
+  try {
+    const harness = await createRemoteHarness({ baseUrl: fake.base, appKey: "pk_test", externalUserId: "u-1" });
+    const waited = await harness.wait("run-1", { intervalMs: 10, timeoutMs: 1000 });
+    assert.equal(waited.status, "completed");
+    assert.equal(waited.output, "Hello");
   } finally {
     await fake.close();
   }

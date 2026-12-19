@@ -778,14 +778,25 @@ sends the same framing, so one parser covers both.
 The same interface, one config change:
 
 ```ts
-import { createRemoteHarness } from "leftspin-sdk";
+import { createRemoteHarness } from "leftspin-sdk/client";   // no node:* imports — bundles for RN/Expo
 
 const harness = await createRemoteHarness({
-  baseUrl: "https://app-harness.example.com",
-  appKey: process.env.LEFTSPIN_APP_KEY!,     // publishable key — this runs on a client
+  baseUrl: "https://api.leftspinai.com",
+  appKey: "pk_live_…",                        // publishable key — safe in the app
   externalUserId: user.id,
 });
 ```
+
+The `/client` entry is the same remote adapter with a three-file closure and **zero Node builtins** —
+that is the entry for an app (React Native, Expo, a browser). The package root (`leftspin-sdk`)
+carries the local loop and its `node:fs` / `node:crypto` imports and is for your own backend.
+
+Approval-gated runs: `run()` returns with `status === "waiting"` when a run parks on a gate.
+`getRun(runId)` returns the deployment's record (`run`, `steps`, `approvals`, `artifacts`,
+`side_effects`, `usage`); `approve(runId, approvalId, "approve" | "reject", note?)` releases it;
+`cancel(runId)` stops a run; `wait(runId)` polls until the status is no longer `queued`/`running`
+and returns `{ runId, status, output?, reason? }` (status is the deployment's own: `completed`,
+`failed`, `canceled`, or `waiting` — approve, then `wait()` again).
 
 Wire contract: `POST /v1/session` → `POST /v1/runs` → SSE `GET /v1/runs/:id/events`, with the terminal
 status read from `GET /v1/runs/:id` (the resource is authoritative; inferring "did it finish" from
