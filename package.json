@@ -1,6 +1,6 @@
 {
   "name": "leftspin-sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Leftspin App SDK \u2014 a byte-stable-prefix tool loop for mobile AI features. Import it into your own backend.",
   "license": "MIT",
   "repository": {

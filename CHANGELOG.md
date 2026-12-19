@@ -1,19 +1,9 @@
 # Changelog
 
-## 0.7.0 — the app-side entry (`leftspin-sdk/client`)
+## 0.8.0 — hosted agents and tool calling
 
 **Added**
 
-- `leftspin-sdk/client`: the remote client (`createRemoteHarness`, `RemoteHarness`) is its own export
-  path. Its import closure is `errors.js` + `providers/sse.js` only — no `node:*` builtins — so it
-  bundles in React Native / Expo without Metro shims. The root entry (`leftspin-sdk`) keeps the local
-  loop and stays Node-only.
-- `RemoteHarness.getRun(runId)` — the deployment's run record (`{ run, steps, approvals, artifacts,
-  side_effects, usage }`), for reading the outcome and pending approvals.
-- `RemoteHarness.approve(runId, approvalId, decision, note?)` and `cancel(runId)` — release or stop a
-  run whose `run()` ended with status `waiting`.
-- `RemoteHarness.wait(runId)` — poll while a run is `queued`/`running`; returns the deployment status
-  (`completed`, `failed`, `canceled`, or `waiting` on a gate).
 - Hosted agent / tool calling (`workflow: "agent"`):
   - `RemoteHarness.agent(message, { maxRounds, maxToolCalls, signal, onEvent, idempotencyKey })`
     creates and awaits a bounded model ↔ tool loop; `tool.call` / `tool.completed` / `tool.failed`
@@ -29,6 +19,22 @@
   - `docs/AGENT_TOOL_CALLS.md`: declarations, HTTP endpoint contract + HMAC signing, reconcile,
     client tools, events, curl/TypeScript examples, limits and security; README comparison table and
     `docs/HOSTED_QUICKSTART.md` updated.
+- Hosted agent and client-tool tests (292 total) against the fake deployment.
+
+## 0.7.0 — the app-side entry (`leftspin-sdk/client`)
+
+**Added**
+
+- `leftspin-sdk/client`: the remote client (`createRemoteHarness`, `RemoteHarness`) is its own export
+  path. Its import closure is `errors.js` + `providers/sse.js` only — no `node:*` builtins — so it
+  bundles in React Native / Expo without Metro shims. The root entry (`leftspin-sdk`) keeps the local
+  loop and stays Node-only.
+- `RemoteHarness.getRun(runId)` — the deployment's run record (`{ run, steps, approvals, artifacts,
+  side_effects, usage }`), for reading the outcome and pending approvals.
+- `RemoteHarness.approve(runId, approvalId, decision, note?)` and `cancel(runId)` — release or stop a
+  run whose `run()` ended with status `waiting`.
+- `RemoteHarness.wait(runId)` — poll while a run is `queued`/`running`; returns the deployment status
+  (`completed`, `failed`, `canceled`, or `waiting` on a gate).
 - Tests for the three against the fake deployment.
 
 ## 0.6.0 — hosted provider setup, usage, and public-release readiness

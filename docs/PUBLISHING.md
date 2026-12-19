@@ -17,7 +17,7 @@ If it now exists, stop and pick a name — do not publish under a name you do no
 `package.json` version is what the registry keeps forever; a version cannot be unpublished
 after 72 hours. For the first public release:
 
-- `0.7.0` is the current (first public) version; the API is honest about being pre-1.0. Breaking changes are
+- `0.8.0` is the current version (0.6.0 was the first public release); the API is honest about being pre-1.0. Breaking changes are
   allowed in `0.x` and are listed in `CHANGELOG.md`.
 - **A release that changes what the journal stores bumps `SCHEMA_VERSION` in
   `src/store/sqlite.ts`, adds an entry to `MIGRATIONS`, and says so in the changelog.** A release
