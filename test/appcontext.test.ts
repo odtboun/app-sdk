@@ -164,3 +164,116 @@ test("defineAppContext refuses duplicate tools", () => {
     /duplicate tool 'a'/,
   );
 });
+
+test("preserves hosted execution fields from a tool declaration", async () => {
+  await withTempContext(async (dir) => {
+    await writeFile(
+      join(dir, "tools/echo.yaml"),
+      [
+        "description: Echo the message through the app backend",
+        "mode: reconcilable",
+        "schema:",
+        "  type: object",
+        "  properties:",
+        "    message: {type: string}",
+        "  required: [message]",
+        "  additionalProperties: false",
+        "hot: true",
+        "executor: http",
+        "endpoint: https://api.example.com/tools/echo",
+        "secret: tool_signing_key",
+        "timeout_ms: 8000",
+        "max_result_bytes: 4096",
+        "approval: always",
+        "cost_micros: 12",
+      ].join("\n"),
+    );
+    const ctx = await loadAppContext(dir);
+    const echo = ctx.toolDecls.find((t) => t.name === "echo");
+    assert.deepEqual(echo, {
+      name: "echo",
+      description: "Echo the message through the app backend",
+      schema: {
+        type: "object",
+        properties: { message: { type: "string" } },
+        required: ["message"],
+        additionalProperties: false,
+      },
+      hot: true,
+      executor: "http",
+      endpoint: "https://api.example.com/tools/echo",
+      secret: "tool_signing_key",
+      timeout_ms: 8000,
+      max_result_bytes: 4096,
+      approval: "always",
+      cost_micros: 12,
+    });
+    assert.equal(ctx.toolModes.echo, "reconcilable");
+  });
+});
+
+test("a client tool needs no endpoint, and approval accepts a boolean", async () => {
+  await withTempContext(async (dir) => {
+    await writeFile(
+      join(dir, "tools/contacts.yaml"),
+      [
+        "description: Read contacts from the device",
+        "schema: {type: object, properties: {}}",
+        "executor: client",
+        "approval: false",
+      ].join("\n"),
+    );
+    const ctx = await loadAppContext(dir);
+    const contacts = ctx.toolDecls.find((t) => t.name === "contacts");
+    assert.equal(contacts?.executor, "client");
+    assert.equal(contacts?.endpoint, undefined);
+    assert.equal(contacts?.approval, false);
+  });
+});
+
+test("invalid hosted fields fail closed, naming the field", async () => {
+  const cases: Array<[string, RegExp]> = [
+    ["executor: lambda", /'executor' must be one of http, client/],
+    ["endpoint: not a url", /'endpoint' is not a valid URL/],
+    ["endpoint: ftp://example.com/tool", /'endpoint' must be http or https/],
+    ["secret: ''", /'secret' must name an app secret/],
+    ["timeout_ms: 0", /'timeout_ms' must be a positive integer/],
+    ["timeout_ms: 1.5", /'timeout_ms' must be a positive integer/],
+    ["max_result_bytes: -1", /'max_result_bytes' must be a positive integer/],
+    ["approval: sometimes", /'approval' must be true, false or "always"/],
+    ["cost_micros: -5", /'cost_micros' must be a non-negative integer/],
+  ];
+  for (const [line, pattern] of cases) {
+    await withTempContext(async (dir) => {
+      await writeFile(
+        join(dir, "tools/bad.yaml"),
+        `description: Bad tool\nschema: {type: object}\n${line}\n`,
+      );
+      await assert.rejects(loadAppContext(dir), pattern, line);
+    });
+  }
+});
+
+test("a root JSON-Schema tool file does not leak hosted metadata into its schema", async () => {
+  await withTempContext(async (dir) => {
+    await writeFile(
+      join(dir, "tools/weather.json"),
+      JSON.stringify({
+        description: "Weather for a city",
+        type: "object",
+        properties: { city: { type: "string" } },
+        executor: "http",
+        endpoint: "https://api.example.com/weather",
+        timeout_ms: 5000,
+      }),
+    );
+    const ctx = await loadAppContext(dir);
+    const weather = ctx.toolDecls.find((t) => t.name === "weather");
+    assert.equal(weather?.executor, "http");
+    assert.equal(weather?.timeout_ms, 5000);
+    assert.equal(weather?.schema["executor"], undefined);
+    assert.equal(weather?.schema["endpoint"], undefined);
+    assert.equal(weather?.schema["timeout_ms"], undefined);
+    assert.deepEqual(weather?.schema["properties"], { city: { type: "string" } });
+  });
+});

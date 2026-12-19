@@ -75,6 +75,7 @@ Usage
 Commands
   init [dir]              scaffold a leftspin/ app context (never overwrites)
   run <input...>          one run, streamed to stdout, then a metrics line
+  agent <message...>      hosted agent workflow: tool calls + final text (hosted only)
   dev                     interactive loop against the same journal
   eval [name...]          run evals/*.jsonl
   call <capability> "prompt"  one model binding: text, or an artifact id and its cost
@@ -114,6 +115,8 @@ Options
   --shape <name>          extract|media|converse|plan|research|transact|ui|batch
   --max-steps <n>         provider calls before the run stops (default 6)
   --max-cost <usd>        money ceiling for one run (default 0.25)
+  --max-rounds <n>        agent: model rounds (default 6, max 20)
+  --max-tool-calls <n>    agent: tool calls across rounds (default 16, max 100)
   --api <url>             App Harness base URL for init/run/runs/push (default: LEFTSPIN_API)
   --app <id>              app id for init/run/runs/push (or LEFTSPIN_APP)
   --secret-key <sk_…>     app secret for push (prefer LEFTSPIN_SECRET_KEY)
@@ -179,6 +182,8 @@ const FLAGS_WITH_VALUES = new Set([
   "shape",
   "max-steps",
   "max-cost",
+  "max-rounds",
+  "max-tool-calls",
   "iterations",
   "run",
   "limit",
@@ -1122,6 +1127,13 @@ async function cmdPush(args: Args): Promise<number> {
       schema: decl.schema,
       mode: context.toolModes[decl.name] ?? "idempotent",
       hot: decl.hot === true,
+      ...(decl.executor === undefined ? {} : { executor: decl.executor }),
+      ...(decl.endpoint === undefined ? {} : { endpoint: decl.endpoint }),
+      ...(decl.secret === undefined ? {} : { secret: decl.secret }),
+      ...(decl.timeout_ms === undefined ? {} : { timeout_ms: decl.timeout_ms }),
+      ...(decl.max_result_bytes === undefined ? {} : { max_result_bytes: decl.max_result_bytes }),
+      ...(decl.approval === undefined ? {} : { approval: decl.approval }),
+      ...(decl.cost_micros === undefined ? {} : { cost_micros: decl.cost_micros }),
     })),
     playbooks: Object.fromEntries(context.playbooks),
     model: context.model,
@@ -1299,6 +1311,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdInit(args);
       case "run":
         return await cmdRun(args);
+      case "agent":
+        return await cmdAgent(args);
       case "dev":
         return await cmdDev(args);
       case "eval":
@@ -1337,6 +1351,78 @@ async function main(argv: string[]): Promise<number> {
 
 const exitCode = await main(process.argv.slice(2));
 process.exitCode = exitCode;
+
+/**
+ * `leftspin agent "<message>"` — the hosted `agent` workflow: a bounded model ↔
+ * tool loop on the deployment, printing each tool call and its result. It needs
+ * `hosted.json` (or --api/--app plus a publishable key); the local loop is `run`.
+ */
+async function cmdAgent(args: Args): Promise<number> {
+  const message = args.positional.join(" ");
+  if (message.trim() === "") throw new Error('agent needs a message, e.g. leftspin agent "book me a flight"');
+
+  const hosted = await readHostedConfig(resolve(flag(args, "dir") ?? CONTEXT_DIR));
+  const api = (flag(args, "api") ?? env("LEFTSPIN_API") ?? hosted?.api)?.replace(/\/+$/, "");
+  const app = flag(args, "app") ?? env("LEFTSPIN_APP") ?? hosted?.app ?? "(app)";
+  if (api === undefined) {
+    throw new HarnessError(
+      "config_invalid",
+      "agent needs a hosted deployment — run `leftspin init --api <url> --app <id> --app-key sk_… --publishable-key pk_…` or pass --api and --app. The agent workflow runs on the App Harness; use `leftspin run` for the local loop.",
+    );
+  }
+  const remote = await hostedHarness(
+    { api, app, ...(hosted?.publishable_key === undefined ? {} : { publishable_key: hosted.publishable_key }) },
+    {
+      publishableKey: flag(args, "publishable-key") ?? env("LEFTSPIN_PUBLISHABLE_KEY"),
+      externalUserId: flag(args, "user") ?? env("LEFTSPIN_USER") ?? "cli:local",
+      workflow: "agent",
+    },
+  );
+  const quiet = args.flags.has("quiet");
+  const maxRounds = flagNumber(args, "max-rounds");
+  const maxToolCalls = flagNumber(args, "max-tool-calls");
+
+  let printed = false;
+  const result = await remote.agent(message, {
+    ...(maxRounds === undefined ? {} : { maxRounds }),
+    ...(maxToolCalls === undefined ? {} : { maxToolCalls }),
+    onEvent: (event) => {
+      if (event.t === "text.delta") {
+        printed = true;
+        if (!quiet) process.stdout.write(event.text);
+      }
+      if (quiet) return;
+      if (event.t === "tool.call") {
+        const executor = event.executor === undefined ? "" : ` ${event.executor}`;
+        const mode = event.mode === undefined ? "" : `/${event.mode}`;
+        process.stdout.write(`\n[tool] ${event.name}${executor}${mode} ${JSON.stringify(event.args)}\n`);
+      }
+      if (event.t === "tool.completed") process.stdout.write(`[result] ok\n`);
+      if (event.t === "tool.failed") process.stdout.write(`[result] error: ${event.error}\n`);
+    },
+  });
+  const output = result.output as { text?: string; tool_calls?: unknown[] } | null | undefined;
+  if (!printed && !quiet && typeof output?.text === "string" && output.text !== "") {
+    process.stdout.write(output.text);
+    printed = true;
+  }
+  if (!quiet && printed) process.stdout.write("\n");
+
+  const calls = Array.isArray(output?.tool_calls) ? output.tool_calls.length : 0;
+  const waiting = result.status === "waiting" ? " · waiting on a client tool call or approval" : "";
+  process.stdout.write(
+    [
+      `run ${result.runId} · ${result.status}${waiting} · $${result.metrics.costUsd.toFixed(6)}`,
+      `  on ${api}, app ${app} · ${String(calls)} tool call(s)`,
+      ...(result.status === "waiting"
+        ? ["  answer client tool calls with RemoteHarness.submitToolResult (docs/AGENT_TOOL_CALLS.md)"]
+        : []),
+      `  tail: leftspin runs tail ${result.runId} --app ${app}`,
+      "",
+    ].join("\n"),
+  );
+  return result.status === "ok" || result.status === "waiting" ? 0 : 1;
+}
 
 /**
  * `run` against a deployment: a publishable key, a user id, and the run id the

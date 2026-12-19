@@ -178,12 +178,21 @@ async function loadToolDecls(
       );
     }
 
+    const mode = raw["mode"];
     const decl = validateToolDecl(
       {
         name: stem,
         description: raw["description"],
         schema: raw["schema"] ?? inferSchema(raw, rel),
         hot: raw["hot"],
+        mode,
+        executor: raw["executor"],
+        endpoint: raw["endpoint"],
+        secret: raw["secret"],
+        timeout_ms: raw["timeout_ms"],
+        max_result_bytes: raw["max_result_bytes"],
+        approval: raw["approval"],
+        cost_micros: raw["cost_micros"],
       },
       rel,
     );
@@ -192,17 +201,7 @@ async function loadToolDecls(
     }
     seen.add(decl.name);
 
-    const mode = raw["mode"];
-    if (mode !== undefined) {
-      if (typeof mode !== "string" || !TOOL_MODES.includes(mode as ToolMode)) {
-        throw new HarnessError(
-          "app_context_invalid",
-          `${rel}: 'mode' must be one of ${TOOL_MODES.join(", ")} (got '${String(mode)}')`,
-          { file: rel },
-        );
-      }
-      modes[decl.name] = mode as ToolMode;
-    }
+    if (mode !== undefined) modes[decl.name] = mode as ToolMode;
 
     decls.push(decl);
   }
@@ -213,7 +212,22 @@ async function loadToolDecls(
 /** A file that is itself a JSON Schema (`type: object` at the root) is accepted. */
 function inferSchema(raw: Record<string, unknown>, rel: string): Record<string, unknown> {
   if (typeof raw["type"] === "string") {
-    const { name: _n, description: _d, hot: _h, ...rest } = raw;
+    // Declaration metadata is not part of the schema. Anything left here would
+    // change the prompt prefix whenever an endpoint or timeout is edited.
+    const {
+      name: _n,
+      description: _d,
+      hot: _h,
+      mode: _m,
+      executor: _e,
+      endpoint: _p,
+      secret: _s,
+      timeout_ms: _t,
+      max_result_bytes: _b,
+      approval: _a,
+      cost_micros: _c,
+      ...rest
+    } = raw;
     return rest;
   }
   throw new HarnessError(
@@ -223,7 +237,25 @@ function inferSchema(raw: Record<string, unknown>, rel: string): Record<string, 
   );
 }
 
-function validateToolDecl(input: { name: unknown; description: unknown; schema: unknown; hot?: unknown }, rel: string): ToolSchema {
+const EXECUTORS: readonly ("http" | "client")[] = ["http", "client"];
+
+function validateToolDecl(
+  input: {
+    name: unknown;
+    description: unknown;
+    schema: unknown;
+    hot?: unknown;
+    mode?: unknown;
+    executor?: unknown;
+    endpoint?: unknown;
+    secret?: unknown;
+    timeout_ms?: unknown;
+    max_result_bytes?: unknown;
+    approval?: unknown;
+    cost_micros?: unknown;
+  },
+  rel: string,
+): ToolSchema {
   const name = input.name;
   if (typeof name !== "string" || !TOOL_NAME.test(name)) {
     throw new HarnessError(
@@ -246,12 +278,103 @@ function validateToolDecl(input: { name: unknown; description: unknown; schema: 
   if (hot !== undefined && typeof hot !== "boolean") {
     throw new HarnessError("app_context_invalid", `${rel}: 'hot' must be true or false`, { file: rel });
   }
+  if (input.mode !== undefined) {
+    if (typeof input.mode !== "string" || !TOOL_MODES.includes(input.mode as ToolMode)) {
+      throw new HarnessError(
+        "app_context_invalid",
+        `${rel}: 'mode' must be one of ${TOOL_MODES.join(", ")} (got '${String(input.mode)}')`,
+        { file: rel },
+      );
+    }
+  }
+  const executor = input.executor;
+  if (executor !== undefined) {
+    if (typeof executor !== "string" || !EXECUTORS.includes(executor as "http" | "client")) {
+      throw new HarnessError(
+        "app_context_invalid",
+        `${rel}: 'executor' must be one of ${EXECUTORS.join(", ")} (got '${String(executor)}')`,
+        { file: rel },
+      );
+    }
+  }
+  const endpoint = input.endpoint;
+  if (endpoint !== undefined) {
+    if (typeof endpoint !== "string" || endpoint.trim() === "") {
+      throw new HarnessError("app_context_invalid", `${rel}: 'endpoint' must be a non-empty URL string`, { file: rel });
+    }
+    let url: URL;
+    try {
+      url = new URL(endpoint);
+    } catch {
+      throw new HarnessError("app_context_invalid", `${rel}: 'endpoint' is not a valid URL (got '${endpoint}')`, {
+        file: rel,
+      });
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw new HarnessError(
+        "app_context_invalid",
+        `${rel}: 'endpoint' must be http or https (got '${url.protocol}')`,
+        { file: rel },
+      );
+    }
+  }
+  const secret = input.secret;
+  if (secret !== undefined && (typeof secret !== "string" || secret.trim() === "")) {
+    throw new HarnessError(
+      "app_context_invalid",
+      `${rel}: 'secret' must name an app secret (a non-empty string), never the secret value`,
+      { file: rel },
+    );
+  }
+  const timeoutMs = input.timeout_ms;
+  if (timeoutMs !== undefined && (!isPositiveInteger(timeoutMs) || timeoutMs > 86_400_000)) {
+    throw new HarnessError(
+      "app_context_invalid",
+      `${rel}: 'timeout_ms' must be a positive integer (milliseconds, at most 86400000)`,
+      { file: rel },
+    );
+  }
+  const maxResultBytes = input.max_result_bytes;
+  if (maxResultBytes !== undefined && !isPositiveInteger(maxResultBytes)) {
+    throw new HarnessError(
+      "app_context_invalid",
+      `${rel}: 'max_result_bytes' must be a positive integer`,
+      { file: rel },
+    );
+  }
+  const approval = input.approval;
+  if (approval !== undefined && typeof approval !== "boolean" && approval !== "always") {
+    throw new HarnessError(
+      "app_context_invalid",
+      `${rel}: 'approval' must be true, false or "always" (got '${String(approval)}')`,
+      { file: rel },
+    );
+  }
+  const costMicros = input.cost_micros;
+  if (costMicros !== undefined && (!Number.isInteger(costMicros) || (costMicros as number) < 0)) {
+    throw new HarnessError(
+      "app_context_invalid",
+      `${rel}: 'cost_micros' must be a non-negative integer (micro-dollars)`,
+      { file: rel },
+    );
+  }
   return {
     name,
     description: description.trim(),
     schema: schema as Record<string, unknown>,
     ...(hot === undefined ? {} : { hot }),
+    ...(executor === undefined ? {} : { executor: executor as "http" | "client" }),
+    ...(endpoint === undefined ? {} : { endpoint: (endpoint as string).trim() }),
+    ...(secret === undefined ? {} : { secret: (secret as string).trim() }),
+    ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs as number }),
+    ...(maxResultBytes === undefined ? {} : { max_result_bytes: maxResultBytes as number }),
+    ...(approval === undefined ? {} : { approval: approval as boolean | "always" }),
+    ...(costMicros === undefined ? {} : { cost_micros: costMicros as number }),
   };
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
 async function loadPlaybooks(dir: string, files: Map<string, string>): Promise<Map<string, string>> {

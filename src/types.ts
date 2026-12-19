@@ -63,7 +63,20 @@ export type Event =
     }
   | { t: "step.start"; step: number }
   | { t: "text.delta"; text: string }
-  | { t: "tool.call"; id: string; name: string; args: unknown }
+  | {
+      t: "tool.call";
+      /** Local loop call id; for a hosted run this is the engine's `call_id`. */
+      id: string;
+      /** Local loop tool name; for a hosted run this is the engine's `tool`. */
+      name: string;
+      args: unknown;
+      /** Hosted runs: the engine's `call_id` (same as `id` on the remote surface). */
+      callId?: string;
+      /** Hosted runs: `http` or `client`. */
+      executor?: string;
+      /** Hosted runs: `idempotent`, `reconcilable` or `unreconcilable`. */
+      mode?: string;
+    }
   | {
       t: "tool.result";
       id: string;
@@ -72,6 +85,23 @@ export type Event =
       error?: string;
       /** True when the result came from the journal instead of a fresh execution. */
       replayed?: boolean;
+    }
+  | {
+      /** Hosted runs only: a tool call finished (`tool.completed` on the wire). */
+      t: "tool.completed";
+      callId: string;
+      tool: string;
+      result: unknown;
+      costMicros?: number;
+      /** True when a reconcilable tool's result was recovered instead of executed. */
+      reconciled?: boolean;
+    }
+  | {
+      /** Hosted runs only: a tool call failed (`tool.failed` on the wire). */
+      t: "tool.failed";
+      callId: string;
+      tool: string;
+      error: string;
     }
   | {
       t: "run.metrics";
@@ -412,6 +442,15 @@ export interface CacheSegment {
   breakpoint?: boolean;
 }
 
+export type ToolExecutor = "http" | "client";
+
+/**
+ * A tool declaration from `tools/<name>.yaml` or `defineAppContext`.
+ *
+ * Only `name`, `description` and `schema` reach the model and the prompt prefix
+ * (`docs/AGENT_TOOL_CALLS.md`). The hosted execution fields are preserved for
+ * `leftspin push` and ignored by the local loop, whose handlers are code.
+ */
 export interface ToolSchema {
   name: string;
   description: string;
@@ -422,6 +461,20 @@ export interface ToolSchema {
    * hash stays a function of the app context and not of a deploy.
    */
   hot?: boolean;
+  /** Hosted execution: `http` (default) calls an endpoint; `client` parks the run. */
+  executor?: ToolExecutor;
+  /** HTTPS endpoint for an `http` tool. Ignored by the local loop. */
+  endpoint?: string;
+  /** Name of an app secret used as the HMAC shared secret; never the value. */
+  secret?: string;
+  /** Hosted per-call timeout in milliseconds. */
+  timeout_ms?: number;
+  /** Hosted cap on the tool result size in bytes. */
+  max_result_bytes?: number;
+  /** `true` or `"always"` gates the hosted call behind a human approval. */
+  approval?: boolean | "always";
+  /** Optional hosted per-call metering price, in micro-dollars. */
+  cost_micros?: number;
 }
 
 /**

@@ -136,8 +136,11 @@ export { encodeGif, lzwEncode } from "./media/gif.ts";
 export {
   RemoteHarness,
   createRemoteHarness,
+  type AgentRunOptions,
   type RemoteOptions,
   type RemoteSession,
+  type RemoteToolCall,
+  type ToolResultAck,
 } from "./remote/client.ts";
 
 export { loadEvalCases, runEvals, formatEvalReport, percentile, type EvalCase, type EvalReport } from "./eval/runner.ts";

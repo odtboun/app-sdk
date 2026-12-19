@@ -50,6 +50,45 @@ export interface RemoteSession {
   userId?: string;
 }
 
+/** One row from `GET /v1/runs/{id}` → `tool_calls` (hosted agent runs). */
+export interface RemoteToolCall {
+  call_id: string;
+  tool: string;
+  args: unknown;
+  mode: string;
+  executor: string;
+  status: string;
+  result: unknown;
+  error: string | null;
+  round: number;
+  idx: number;
+  idempotency_key: string;
+  created_at: string;
+  finished_at: string | null;
+}
+
+/** Options for the hosted `agent` convenience: a bounded model ↔ tool loop. */
+export interface AgentRunOptions {
+  /** Model rounds before the run fails with `tool_loop_exceeded`. Default 6, max 20. */
+  maxRounds?: number;
+  /** Tool calls across all rounds. Default 16, max 100. */
+  maxToolCalls?: number;
+  signal?: AbortSignal;
+  onEvent?: (event: Event) => void;
+  /** Stable idempotency key so a retried request resumes the same run. */
+  idempotencyKey?: string;
+}
+
+export interface ToolResultAck {
+  ok: boolean;
+  runId: string;
+  callId: string;
+  /** `completed` or `failed`; absent on a duplicate submission from older builds. */
+  status?: string;
+  /** True when the same result had already been recorded. */
+  duplicate?: boolean;
+}
+
 const REFRESH_MARGIN_MS = 60_000;
 
 export class RemoteHarness {
@@ -99,6 +138,45 @@ export class RemoteHarness {
   }
 
   async run(input: RunInput, opts: { signal?: AbortSignal; onEvent?: (event: Event) => void } = {}): Promise<RunResult> {
+    return this.runWithWorkflow(this.options.workflow, input, opts);
+  }
+
+  /**
+   * Create and await a hosted agent run (`workflow: "agent"`): a bounded,
+   * journaled model ↔ tool loop on the deployment. Tool calls stream as
+   * `tool.call` / `tool.completed` / `tool.failed` events; `output` is the run's
+   * `{ text, tool_calls, … }` object.
+   *
+   * If a declared tool uses `executor: "client"`, the run parks with status
+   * `waiting` and this returns the `tool.call` event carrying `callId`. Answer it
+   * with `submitToolResult` or `submitToolError`, then `wait(runId)` for the
+   * next stop. `docs/AGENT_TOOL_CALLS.md` has the full flow.
+   */
+  async agent(message: string, opts: AgentRunOptions = {}): Promise<RunResult> {
+    if (message.trim() === "") {
+      throw new HarnessError("config_invalid", "agent needs a non-empty message");
+    }
+    const payload: Record<string, unknown> = { message };
+    if (opts.maxRounds !== undefined) payload["max_rounds"] = opts.maxRounds;
+    if (opts.maxToolCalls !== undefined) payload["max_tool_calls"] = opts.maxToolCalls;
+    return this.runWithWorkflow(
+      "agent",
+      {
+        input: payload,
+        ...(opts.idempotencyKey === undefined ? {} : { runId: opts.idempotencyKey }),
+      },
+      {
+        ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+        ...(opts.onEvent === undefined ? {} : { onEvent: opts.onEvent }),
+      },
+    );
+  }
+
+  private async runWithWorkflow(
+    workflow: string,
+    input: RunInput,
+    opts: { signal?: AbortSignal; onEvent?: (event: Event) => void } = {},
+  ): Promise<RunResult> {
     const signal = opts.signal ?? new AbortController().signal;
     const session = await this.signIn();
     const events: Event[] = [];
@@ -107,7 +185,7 @@ export class RemoteHarness {
       opts.onEvent?.(event);
     };
 
-    const created = await this.create(input, session, signal);
+    const created = await this.create(input, session, signal, workflow);
     emit({
       t: "run.start",
       runId: created.runId,
@@ -139,6 +217,10 @@ export class RemoteHarness {
     for await (const frame of readSse(response, signal)) {
       const kind = frame.event ?? "";
       if (kind === "stream.end") break;
+      // A run parked on a client tool or an approval is not terminal, so the
+      // deployment's SSE stays open (30 min) waiting for a change. Stop here and
+      // read the status from the run resource: `waiting` is a real answer.
+      if (kind === "run.waiting") break;
       let data: Record<string, unknown> = {};
       try {
         data = JSON.parse(frame.data) as Record<string, unknown>;
@@ -225,9 +307,10 @@ export class RemoteHarness {
     input: RunInput,
     session: RemoteSession,
     signal: AbortSignal,
+    workflow: string,
   ): Promise<{ runId: string; streamUrl?: string }> {
     const body: Record<string, unknown> = {
-      workflow: this.options.workflow,
+      workflow,
       // The chat workflow reads `input.message`; a string run input is that message.
       input: typeof input.input === "string" ? { message: input.input } : input.input,
     };
@@ -259,13 +342,77 @@ export class RemoteHarness {
     return { runId: created.run_id, ...(created.stream_url === undefined ? {} : { streamUrl: created.stream_url }) };
   }
 
-  /**
-   * The deployment's run record: `{ run, steps, approvals, artifacts, side_effects, usage }`.
+  /** The deployment's run record: `{ run, steps, approvals, artifacts, side_effects, usage, tool_calls }`.
    * `run()` reads its outcome from here; an app reads pending approvals from it.
    */
   async getRun(runId: string): Promise<Record<string, unknown>> {
     const session = await this.signIn();
     return this.runBody(runId, session, new AbortController().signal);
+  }
+
+  /** Hosted agent tool-call rows from `GET /v1/runs/{id}` → `tool_calls`. */
+  async getToolCalls(runId: string): Promise<RemoteToolCall[]> {
+    const body = await this.getRun(runId);
+    const rows = body["tool_calls"];
+    return Array.isArray(rows) ? (rows as RemoteToolCall[]) : [];
+  }
+
+  /**
+   * Answer a client-executed tool call: `POST /v1/runs/{runId}/tools/{callId}/result`
+   * with `{ result }`. The run parks in `waiting` and emits `tool.call`; the
+   * worker resumes from the journal after this call. Repeating the same
+   * submission returns `duplicate: true`; an unknown/foreign call is a 404.
+   */
+  async submitToolResult(runId: string, callId: string, result: unknown): Promise<ToolResultAck> {
+    return this.submitToolCall(runId, callId, { result });
+  }
+
+  /** Answer a client-executed tool call with an error message instead of a result. */
+  async submitToolError(runId: string, callId: string, error: string): Promise<ToolResultAck> {
+    return this.submitToolCall(runId, callId, { error });
+  }
+
+  private async submitToolCall(
+    runId: string,
+    callId: string,
+    body: { result: unknown } | { error: string },
+  ): Promise<ToolResultAck> {
+    if ("error" in body && body.error.trim() === "") {
+      throw new HarnessError("config_invalid", "submitToolError needs a non-empty error message");
+    }
+    if ("result" in body && body.result === undefined) {
+      throw new HarnessError("config_invalid", "submitToolResult needs a result value");
+    }
+    const session = await this.signIn();
+    const response = await this.fetchImpl(
+      `${this.options.baseUrl}/v1/runs/${encodeURIComponent(runId)}/tools/${encodeURIComponent(callId)}/result`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${session.token}` },
+        body: JSON.stringify(body),
+      },
+    );
+    if (!response.ok) {
+      throw new HarnessError(
+        "provider_error",
+        `tool result: HTTP ${String(response.status)} — ${await snippet(response)}`,
+        { status: response.status, runId, callId },
+      );
+    }
+    const parsed = (await response.json()) as {
+      ok?: boolean;
+      run_id?: string;
+      call_id?: string;
+      status?: string;
+      duplicate?: boolean;
+    };
+    return {
+      ok: parsed.ok !== false,
+      runId: typeof parsed.run_id === "string" ? parsed.run_id : runId,
+      callId: typeof parsed.call_id === "string" ? parsed.call_id : callId,
+      ...(typeof parsed.status === "string" ? { status: parsed.status } : {}),
+      ...(parsed.duplicate === true ? { duplicate: true } : {}),
+    };
   }
 
   /**
@@ -388,7 +535,7 @@ function defaultMap(kind: string, data: Record<string, unknown>): Event | null {
   if (kind === "step.started") {
     return { t: "step.start", step: typeof data["step"] === "number" ? data["step"] : 0 };
   }
-  if (kind === "message" || kind === "text.delta") {
+  if (kind === "message" || kind === "text.delta" || kind === "token") {
     const text = typeof data["text"] === "string" ? data["text"] : typeof data["delta"] === "string" ? data["delta"] : "";
     return text === "" ? null : { t: "text.delta", text };
   }
@@ -397,10 +544,54 @@ function defaultMap(kind: string, data: Record<string, unknown>): Event | null {
     const provenance = artifactFrom(data2);
     return { t: "media.generated", data: provenance };
   }
-  if (kind === "tool.call" || kind === "tool.result") {
-    return null; // the runtime journals tool activity; it is not part of this surface
+  if (kind === "tool.call") {
+    const callId = strField(data, "call_id") ?? strField(data, "id") ?? "";
+    const tool = strField(data, "tool") ?? strField(data, "name") ?? "";
+    const executor = strField(data, "executor");
+    const mode = strField(data, "mode");
+    return {
+      t: "tool.call",
+      id: callId,
+      name: tool,
+      args: data["args"] ?? {},
+      callId,
+      ...(executor === undefined ? {} : { executor }),
+      ...(mode === undefined ? {} : { mode }),
+    };
+  }
+  if (kind === "tool.completed") {
+    const callId = strField(data, "call_id") ?? strField(data, "callId") ?? "";
+    const tool = strField(data, "tool") ?? "";
+    const cost = data["cost_micros"] ?? data["costMicros"];
+    const reconciled = data["reconciled"];
+    return {
+      t: "tool.completed",
+      callId,
+      tool,
+      result: data["result"],
+      ...(typeof cost === "number" ? { costMicros: cost } : {}),
+      ...(reconciled === true ? { reconciled: true } : {}),
+    };
+  }
+  if (kind === "tool.failed") {
+    const callId = strField(data, "call_id") ?? strField(data, "callId") ?? "";
+    const tool = strField(data, "tool") ?? "";
+    return {
+      t: "tool.failed",
+      callId,
+      tool,
+      error: typeof data["error"] === "string" ? data["error"] : "tool failed",
+    };
+  }
+  if (kind === "tool.result") {
+    return null; // local-only name; remote runs use tool.completed / tool.failed
   }
   return null;
+}
+
+function strField(data: Record<string, unknown>, key: string): string | undefined {
+  const value = data[key];
+  return typeof value === "string" ? value : undefined;
 }
 
 /** A runtime event carries the attachment metadata and provenance; that is all. */

@@ -183,6 +183,37 @@ test("marking more than the limit as hot is refused", () => {
   assert.throws(() => buildCachePlan(ctx, { input: "hi" }, OPTS), /at most 8 may be inline/);
 });
 
+test("hosted execution metadata never changes the prompt prefix", () => {
+  const schema = { type: "object", properties: { query: { type: "string" } }, required: ["query"] };
+  const plain = defineAppContext({
+    systemPrompt: "search app",
+    tools: [{ name: "search", description: "Search things", schema }],
+  });
+  const hosted = defineAppContext({
+    systemPrompt: "search app",
+    tools: [
+      {
+        name: "search",
+        description: "Search things",
+        schema,
+        executor: "http",
+        endpoint: "https://api.example.com/search",
+        secret: "search_signing_key",
+        timeout_ms: 5000,
+        max_result_bytes: 2048,
+        approval: true,
+        cost_micros: 3,
+      },
+    ],
+  });
+  const a = buildCachePlan(plain, { input: "hi" }, OPTS);
+  const b = buildCachePlan(hosted, { input: "hi" }, OPTS);
+  assert.equal(b.appPrefix.hash, a.appPrefix.hash);
+  assert.equal(b.appPrefix.bytes, a.appPrefix.bytes);
+  assert.deepEqual(b.appPrefix.tools, a.appPrefix.tools);
+  assert.doesNotMatch(b.appPrefix.bytes, /api\.example\.com|search_signing_key|timeout/);
+});
+
 test("a prefix that would be unstable is refused before it is sent", async () => {
   const ctx = await loadAppContext(FIXTURE);
   const dirty: AppContext = { ...ctx, systemPrompt: `${ctx.systemPrompt}\r\nline with trailing space   ` };
